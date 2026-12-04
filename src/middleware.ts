@@ -61,20 +61,25 @@ export async function middleware(request: NextRequest) {
     request.nextUrl.pathname.startsWith('/dashboard') ||
     request.nextUrl.pathname.startsWith('/meetings') ||
     request.nextUrl.pathname.startsWith('/tasks') ||
-    request.nextUrl.pathname.startsWith('/settings');
+    request.nextUrl.pathname.startsWith('/settings') ||
+    request.nextUrl.pathname.startsWith('/meet');
 
   // If in demo mode or has demo cookie, allow access to protected routes
   if (!user && isProtectedRoute && !isDemoMode && !hasDemoCookie) {
     const redirectUrl = request.nextUrl.clone();
     redirectUrl.pathname = '/login';
-    redirectUrl.searchParams.set('redirectedFrom', request.nextUrl.pathname);
+    const target = `${request.nextUrl.pathname}${request.nextUrl.search}`;
+    redirectUrl.searchParams.set('redirectedFrom', target);
     return NextResponse.redirect(redirectUrl);
   }
 
   if (user && isAuthRoute && !request.nextUrl.pathname.startsWith('/callback')) {
-    const redirectUrl = request.nextUrl.clone();
-    redirectUrl.pathname = '/dashboard';
-    return NextResponse.redirect(redirectUrl);
+    const requested = request.nextUrl.searchParams.get('redirectedFrom');
+    const safeTarget =
+      requested && requested.startsWith('/') && !requested.startsWith('//')
+        ? requested
+        : '/dashboard';
+    return NextResponse.redirect(new URL(safeTarget, request.url));
   }
 
   return response;

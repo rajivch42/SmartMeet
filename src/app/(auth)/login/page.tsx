@@ -18,12 +18,22 @@ export default function LoginPage() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const supabase = createClient();
 
+  const getRedirectTarget = () => {
+    if (typeof window === 'undefined') return '/dashboard';
+    const requested = new URLSearchParams(window.location.search).get('redirectedFrom');
+    if (requested && requested.startsWith('/') && !requested.startsWith('//')) {
+      return requested;
+    }
+    return '/dashboard';
+  };
+
   const handleGoogleSignIn = async () => {
     setGoogleLoading(true);
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const redirectUrl = `${window.location.origin}/callback`;
+      const nextTarget = getRedirectTarget();
+      const redirectUrl = `${window.location.origin}/callback?next=${encodeURIComponent(nextTarget)}`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
@@ -87,7 +97,7 @@ export default function LoginPage() {
         }
 
         // If email confirmation is disabled, user is immediately logged in
-        router.push('/dashboard');
+        router.push(getRedirectTarget());
         router.refresh();
       } else {
         const { error } = await supabase.auth.signInWithPassword({
@@ -97,7 +107,7 @@ export default function LoginPage() {
 
         if (error) throw error;
 
-        router.push('/dashboard');
+        router.push(getRedirectTarget());
         router.refresh();
       }
     } catch (err: unknown) {

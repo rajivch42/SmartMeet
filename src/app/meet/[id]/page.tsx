@@ -31,6 +31,9 @@ import {
   Captions,
   Send,
   X,
+  Crown,
+  UserX,
+  LogOut,
 } from 'lucide-react';
 import '../meet.css';
 
@@ -89,16 +92,52 @@ function mergeSpeakerTurn(prev: TranscriptLine[], incoming: TranscriptLine): Tra
 interface RemotePeer {
   peerId: string;
   name: string;
+  isHost?: boolean;
+  isMicOn?: boolean;
+  isVideoOn?: boolean;
   stream?: MediaStream;
 }
 
-const ICE_SERVERS = {
-  iceServers: [
+function getIceServers(): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
+  ];
+
+  const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
+  const turnUser = process.env.NEXT_PUBLIC_TURN_USERNAME;
+  const turnCred = process.env.NEXT_PUBLIC_TURN_CREDENTIAL;
+
+  if (turnUrl && turnUser && turnCred) {
+    iceServers.push({
+      urls: turnUrl,
+      username: turnUser,
+      credential: turnCred,
+    });
+  }
+
+  return { iceServers };
+}
+
+/**
+ * Caps outgoing WebRTC video bitrate so a 4-5 person full mesh stays smooth on standard Wi-Fi (~2 Mbps total).
+ */
+async function capPeerVideoBitrate(pc: RTCPeerConnection, maxBps = 450_000) {
+  const senders = pc.getSenders();
+  for (const sender of senders) {
+    if (sender.track?.kind === 'video') {
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = maxBps;
+        await sender.setParameters(params);
+      } catch {}
+    }
+  }
+}
 
 export default function MeetingStudioPage() {
   const params = useParams();
@@ -156,27 +195,64 @@ export default function MeetingStudioPage() {
   const interimTextRef = useRef<string>('');
   interimTextRef.current = interimText;
 
-  const [userName, setUserName] = useState<string>('Rajiv R. Chaurasiya');
+  const [userName, setUserName] = useState<string>('Participant');
+  const [isHost, setIsHost] = useState<boolean>(false);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [mediaReady, setMediaReady] = useState<boolean>(false);
+  const [showEndMenu, setShowEndMenu] = useState<boolean>(false);
+  const [roomNotice, setRoomNotice] = useState<string | null>(null);
 
-  // 1. Fetch meeting info & user profile
+  const userNameRef = useRef(userName);
+  userNameRef.current = userName;
+  const isHostRef = useRef(isHost);
+  isHostRef.current = isHost;
+  const isMicOnRef = useRef(isMicOn);
+  isMicOnRef.current = isMicOn;
+  const isVideoOnRef = useRef(isVideoOn);
+  isVideoOnRef.current = isVideoOn;
+
+  // 1. Fetch authenticated user profile & meeting host ownership BEFORE starting WebRTC
   useEffect(() => {
+    let active = true;
     async function load() {
+      let resolvedUserId: string | null = null;
+      let resolvedName = 'Participant';
+
       try {
         const supabase = createClient();
         const { data: authData } = await supabase.auth.getUser();
         if (authData?.user) {
+          resolvedUserId = authData.user.id;
           const meta = authData.user.user_metadata || {};
-          const resolved = meta.full_name || meta.name || authData.user.email?.split('@')[0] || 'Rajiv';
-          setUserName(resolved);
+          resolvedName =
+            meta.full_name ||
+            meta.name ||
+            authData.user.email?.split('@')[0] ||
+            'Participant';
         }
+      } catch (err) {
+        console.warn('Could not load auth user:', err);
+      }
 
+      if (!active) return;
+      setUserName(resolvedName);
+      userNameRef.current = resolvedName;
+
+      try {
         setLoadingMeeting(true);
-        const res = await fetch(`/api/meetings/${meetingId}`);
+        const res = await fetch(`/api/meetings/${meetingId}`, { cache: 'no-store' });
         if (res.ok) {
           const json = await res.json();
-          if (json.data?.meeting) {
-            setMeeting(json.data.meeting);
+          if (json.data?.meeting && active) {
+            const loaded: Meeting = json.data.meeting;
+            setMeeting(loaded);
+            const ownerMatch =
+              Boolean(resolvedUserId && loaded.user_id === resolvedUserId) ||
+              loaded.user_id === 'current-user';
+            setIsHost(ownerMatch);
+            isHostRef.current = ownerMatch;
             setLoadingMeeting(false);
+            setAuthReady(true);
             return;
           }
         }
@@ -184,24 +260,32 @@ export default function MeetingStudioPage() {
         console.warn('Could not fetch meeting:', err);
       }
 
+      if (!active) return;
+      // Custom ad-hoc URL room fallback
       setMeeting({
         id: meetingId,
-        user_id: 'current-user',
+        user_id: resolvedUserId || 'current-user',
         title: meetingId.includes('-') ? `Team Sync (${meetingId.slice(0, 8)})` : `Meeting: ${meetingId}`,
         meeting_url: typeof window !== 'undefined' ? window.location.href : `/meet/${meetingId}`,
         start_time: new Date().toISOString(),
         end_time: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
         status: 'in_progress',
-        attendees: [{ name: userName, email: 'rajiv.chaurasiya23@vit.edu' }],
+        attendees: [{ name: resolvedName, email: '' }],
         external_calendar_id: null,
         recall_bot_id: null,
         error_message: null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       });
+      setIsHost(true);
+      isHostRef.current = true;
       setLoadingMeeting(false);
+      setAuthReady(true);
     }
     load();
+    return () => {
+      active = false;
+    };
   }, [meetingId]);
 
   // 2. Timer
@@ -281,36 +365,65 @@ export default function MeetingStudioPage() {
     } catch {}
   }, []);
 
-  // 4. Initialize Single Unified Camera & Microphone Stream for Native Mode
+  // 4. Initialize Single Unified Camera & Microphone Stream (480p@24fps for smooth 4-5 person mesh)
   const startCamera = useCallback(async () => {
+    let acquiredStream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+      acquiredStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 24, max: 30 },
+          facingMode: 'user',
+        },
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
       });
+    } catch {
+      // Fallback: if camera is missing or locked by another window, join cleanly with audio-only
+      try {
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        setIsVideoOn(false);
+        isVideoOnRef.current = false;
+        setRoomNotice('Joined in audio-only mode (camera unavailable).');
+      } catch (audioErr) {
+        console.warn('Camera/mic access error:', audioErr);
+        setIsVideoOn(false);
+        setIsMicOn(false);
+        isVideoOnRef.current = false;
+        isMicOnRef.current = false;
+        setErrorMsg('Camera or Microphone blocked. Joined in listen-only mode.');
+      }
+    }
 
-      localStreamRef.current = stream;
-      setLocalStream(stream);
+    if (acquiredStream) {
+      localStreamRef.current = acquiredStream;
+      setLocalStream(acquiredStream);
 
-      const activeMicId = stream.getAudioTracks()[0]?.getSettings()?.deviceId;
+      const activeMicId = acquiredStream.getAudioTracks()[0]?.getSettings()?.deviceId;
       if (activeMicId) {
         setSelectedMicId(activeMicId);
       }
       await refreshAudioDevices();
 
       if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
+        localVideoRef.current.srcObject = acquiredStream;
       }
 
-      attachAudioVisualizer(stream);
-    } catch (err: any) {
-      console.warn('Camera/mic access error:', err);
-      setErrorMsg('Camera or Microphone blocked. Please allow permissions in browser.');
+      attachAudioVisualizer(acquiredStream);
     }
+
+    setMediaReady(true);
   }, [attachAudioVisualizer, refreshAudioDevices]);
 
   // Switch microphone live without dropping WebRTC call or video stream
@@ -374,9 +487,9 @@ export default function MeetingStudioPage() {
     };
   }, [refreshAudioDevices]);
 
-  // 5. Supabase Realtime Multi-Peer WebRTC Mesh Signaling (5-6 peers)
+  // 5. Supabase Realtime Multi-Peer WebRTC Mesh Signaling (runs ONLY after authReady & mediaReady)
   useEffect(() => {
-    if (callMode !== 'native') return;
+    if (callMode !== 'native' || !authReady || !mediaReady) return;
 
     const supabase = createClient();
     const cleanRoom = meetingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
@@ -385,23 +498,57 @@ export default function MeetingStudioPage() {
     });
     channelRef.current = channel;
 
-    // Helper: Create Peer Connection for a remote peer
-    const createPeerConn = (targetPeerId: string, peerName: string, isInitiator: boolean) => {
+    // Helper: Create Peer Connection for a remote peer with deterministic glare-free offer rule
+    const createPeerConn = (
+      targetPeerId: string,
+      peerName: string,
+      peerIsHost = false,
+      peerMicOn = true,
+      peerVideoOn = true
+    ) => {
       if (peerConnectionsRef.current[targetPeerId]) {
+        setRemotePeers((prev) => ({
+          ...prev,
+          [targetPeerId]: {
+            ...prev[targetPeerId],
+            peerId: targetPeerId,
+            name: peerName || prev[targetPeerId]?.name || 'Participant',
+            isHost: peerIsHost,
+            isMicOn: peerMicOn,
+            isVideoOn: peerVideoOn,
+          },
+        }));
         return peerConnectionsRef.current[targetPeerId];
       }
 
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      peerConnectionsRef.current[targetPeerId] = pc;
+      setRemotePeers((prev) => ({
+        ...prev,
+        [targetPeerId]: {
+          peerId: targetPeerId,
+          name: peerName || 'Participant',
+          isHost: peerIsHost,
+          isMicOn: peerMicOn,
+          isVideoOn: peerVideoOn,
+        },
+      }));
 
-      // Add local audio/video tracks
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((track) => {
-          pc.addTrack(track, localStreamRef.current!);
+      const pc = new RTCPeerConnection(getIceServers());
+      peerConnectionsRef.current[targetPeerId] = pc;
+      const shouldOffer = myPeerId > targetPeerId;
+
+      // Add local audio/video tracks (prefer active screen track if sharing)
+      const activeStream = localStreamRef.current;
+      if (activeStream) {
+        activeStream.getTracks().forEach((track) => {
+          const trackToSend =
+            track.kind === 'video' && screenStreamRef.current?.getVideoTracks()[0]
+              ? screenStreamRef.current.getVideoTracks()[0]
+              : track;
+          pc.addTrack(trackToSend, activeStream);
         });
+        capPeerVideoBitrate(pc, 450_000);
       }
 
-      // Send ICE candidates to the target peer via Supabase broadcast
       pc.onicecandidate = (event) => {
         if (event.candidate) {
           channel.send({
@@ -416,21 +563,37 @@ export default function MeetingStudioPage() {
         }
       };
 
-      // When remote track arrives: bind to remote stream state
       pc.ontrack = (event) => {
-        const remoteStream = event.streams[0];
-        setRemotePeers((prev) => ({
-          ...prev,
-          [targetPeerId]: {
-            peerId: targetPeerId,
-            name: peerName,
-            stream: remoteStream,
-          },
-        }));
+        setRemotePeers((prev) => {
+          const existing = prev[targetPeerId];
+          const stream = event.streams[0] || existing?.stream || new MediaStream();
+          if (!stream.getTracks().some((t) => t.id === event.track.id)) {
+            stream.addTrack(event.track);
+          }
+          return {
+            ...prev,
+            [targetPeerId]: {
+              peerId: targetPeerId,
+              name: existing?.name || peerName || 'Participant',
+              isHost: existing?.isHost ?? peerIsHost,
+              isMicOn: existing?.isMicOn ?? peerMicOn,
+              isVideoOn: existing?.isVideoOn ?? peerVideoOn,
+              stream,
+            },
+          };
+        });
       };
 
-      // If initiator: create and send offer
-      if (isInitiator) {
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'failed' && shouldOffer) {
+          try {
+            pc.restartIce();
+          } catch {}
+        }
+      };
+
+      // Deterministic offerer: only the peer with lexicographically higher peerId sends the initial offer
+      if (shouldOffer) {
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer))
           .then(() => {
@@ -440,7 +603,8 @@ export default function MeetingStudioPage() {
               payload: {
                 from: myPeerId,
                 to: targetPeerId,
-                name: userName,
+                name: userNameRef.current,
+                isHost: isHostRef.current,
                 sdp: pc.localDescription,
               },
             });
@@ -451,39 +615,86 @@ export default function MeetingStudioPage() {
       return pc;
     };
 
-    // Listen to room broadcasts
     channel
-      .on('broadcast', { event: 'peer_join' }, async ({ payload }) => {
-        const { peerId: remoteId, name: remoteName } = payload;
+      .on('broadcast', { event: 'peer_join' }, ({ payload }) => {
+        const {
+          peerId: remoteId,
+          name: remoteName,
+          isHost: remoteIsHost,
+          isMicOn: remoteMic,
+          isVideoOn: remoteVideo,
+        } = payload;
         if (!remoteId || remoteId === myPeerId) return;
 
-        // Existing peer initiates offer to the newcomer
-        createPeerConn(remoteId, remoteName, true);
+        // If another authenticated host already exists in an unowned ad-hoc room, defer host badge cleanly
+        if (remoteIsHost && meeting?.user_id === 'current-user') {
+          setIsHost(false);
+          isHostRef.current = false;
+        }
+
+        // Send peer_welcome directly back so the newcomer learns our name, host status, and triggers deterministic offer
+        channel.send({
+          type: 'broadcast',
+          event: 'peer_welcome',
+          payload: {
+            to: remoteId,
+            peerId: myPeerId,
+            name: userNameRef.current,
+            isHost: isHostRef.current,
+            isMicOn: isMicOnRef.current,
+            isVideoOn: isVideoOnRef.current,
+          },
+        });
+
+        createPeerConn(remoteId, remoteName, Boolean(remoteIsHost), remoteMic ?? true, remoteVideo ?? true);
+      })
+      .on('broadcast', { event: 'peer_welcome' }, ({ payload }) => {
+        if (!payload || payload.to !== myPeerId) return;
+        const {
+          peerId: remoteId,
+          name: remoteName,
+          isHost: remoteIsHost,
+          isMicOn: remoteMic,
+          isVideoOn: remoteVideo,
+        } = payload;
+        if (!remoteId || remoteId === myPeerId) return;
+
+        if (remoteIsHost && meeting?.user_id === 'current-user') {
+          setIsHost(false);
+          isHostRef.current = false;
+        }
+
+        createPeerConn(remoteId, remoteName, Boolean(remoteIsHost), remoteMic ?? true, remoteVideo ?? true);
       })
       .on('broadcast', { event: 'signal' }, async ({ payload }) => {
-        const { from, to, sdp, candidate, name: remoteName } = payload;
+        const { from, to, sdp, candidate, name: remoteName, isHost: remoteIsHost } = payload;
         if (to !== myPeerId) return;
 
         let pc = peerConnectionsRef.current[from];
         if (!pc) {
-          pc = createPeerConn(from, remoteName || 'Teammate', false);
+          pc = createPeerConn(from, remoteName || 'Participant', Boolean(remoteIsHost));
         }
 
         if (sdp) {
-          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-          if (sdp.type === 'offer') {
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            channel.send({
-              type: 'broadcast',
-              event: 'signal',
-              payload: {
-                from: myPeerId,
-                to: from,
-                name: userName,
-                sdp: pc.localDescription,
-              },
-            });
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+            if (sdp.type === 'offer') {
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              channel.send({
+                type: 'broadcast',
+                event: 'signal',
+                payload: {
+                  from: myPeerId,
+                  to: from,
+                  name: userNameRef.current,
+                  isHost: isHostRef.current,
+                  sdp: pc.localDescription,
+                },
+              });
+            }
+          } catch (sdpErr) {
+            console.warn('SDP negotiation warning:', sdpErr);
           }
         } else if (candidate) {
           try {
@@ -493,8 +704,54 @@ export default function MeetingStudioPage() {
           }
         }
       })
+      .on('broadcast', { event: 'peer_media_state' }, ({ payload }) => {
+        if (!payload || !payload.peerId) return;
+        setRemotePeers((prev) => {
+          const existing = prev[payload.peerId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [payload.peerId]: {
+              ...existing,
+              isMicOn: payload.isMicOn ?? existing.isMicOn,
+              isVideoOn: payload.isVideoOn ?? existing.isVideoOn,
+            },
+          };
+        });
+      })
+      .on('broadcast', { event: 'host_mute' }, ({ payload }) => {
+        if (payload?.targetPeerId === myPeerId && localStreamRef.current) {
+          const audioTrack = localStreamRef.current.getAudioTracks()[0];
+          if (audioTrack) {
+            audioTrack.enabled = false;
+          }
+          setIsMicOn(false);
+          isMicOnRef.current = false;
+          setRoomNotice('You were muted by the meeting host.');
+          channel.send({
+            type: 'broadcast',
+            event: 'peer_media_state',
+            payload: { peerId: myPeerId, isMicOn: false, isVideoOn: isVideoOnRef.current },
+          });
+        }
+      })
+      .on('broadcast', { event: 'host_kick' }, ({ payload }) => {
+        if (payload?.targetPeerId === myPeerId) {
+          if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach((t) => t.stop());
+          }
+          setRoomNotice('You were removed from this meeting by the host.');
+          setTimeout(() => router.push('/dashboard'), 1500);
+        }
+      })
+      .on('broadcast', { event: 'meeting_ended' }, ({ payload }) => {
+        if (localStreamRef.current) {
+          localStreamRef.current.getTracks().forEach((t) => t.stop());
+        }
+        setRoomNotice(`${payload?.endedBy || 'The host'} ended the meeting.`);
+        setTimeout(() => router.push('/dashboard'), 1800);
+      })
       .on('broadcast', { event: 'peer_caption' }, ({ payload }) => {
-        // Synchronize remote speech transcript lines (merged per continuous speaker turn)
         if (payload && payload.line) {
           const lineId = payload.line.id as string;
           if (seenCaptionIdsRef.current.has(lineId)) return;
@@ -503,7 +760,6 @@ export default function MeetingStudioPage() {
         }
       })
       .on('broadcast', { event: 'peer_chat' }, ({ payload }) => {
-        // Receive real-time typed meeting chat message from peers
         if (payload && payload.message) {
           const msg = payload.message as ChatMessage;
           setChatMessages((prev) => {
@@ -546,17 +802,21 @@ export default function MeetingStudioPage() {
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          // Announce presence to all other peers in the room
           channel.send({
             type: 'broadcast',
             event: 'peer_join',
-            payload: { peerId: myPeerId, name: userName },
+            payload: {
+              peerId: myPeerId,
+              name: userNameRef.current,
+              isHost: isHostRef.current,
+              isMicOn: isMicOnRef.current,
+              isVideoOn: isVideoOnRef.current,
+            },
           });
         }
       });
 
     return () => {
-      // Leave room and clean up peer connections
       channel.send({
         type: 'broadcast',
         event: 'peer_leave',
@@ -566,10 +826,10 @@ export default function MeetingStudioPage() {
       Object.values(peerConnectionsRef.current).forEach((pc) => pc.close());
       peerConnectionsRef.current = {};
     };
-  }, [callMode, meetingId, myPeerId, userName]);
+  }, [callMode, authReady, mediaReady, meetingId, myPeerId, router]);
 
   useEffect(() => {
-    if (callMode === 'native') {
+    if (callMode === 'native' && authReady) {
       startCamera();
     }
     return () => {
@@ -583,54 +843,92 @@ export default function MeetingStudioPage() {
         audioContextRef.current.close().catch(() => {});
       }
     };
-  }, [callMode, startCamera]);
+  }, [callMode, authReady, startCamera]);
 
-  // Toggle Microphone
+  // Toggle Microphone & sync state across all peers
   const toggleMic = () => {
     if (localStreamRef.current) {
       const audioTrack = localStreamRef.current.getAudioTracks()[0];
       if (audioTrack) {
         audioTrack.enabled = !audioTrack.enabled;
-        setIsMicOn(audioTrack.enabled);
+        const nextMic = audioTrack.enabled;
+        setIsMicOn(nextMic);
+        isMicOnRef.current = nextMic;
+        if (channelRef.current) {
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'peer_media_state',
+            payload: { peerId: myPeerId, isMicOn: nextMic, isVideoOn: isVideoOnRef.current },
+          });
+        }
       }
     }
   };
 
-  // Toggle Video
+  // Toggle Video & sync state across all peers
   const toggleVideo = () => {
     if (localStreamRef.current) {
       const videoTrack = localStreamRef.current.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.enabled = !videoTrack.enabled;
-        setIsVideoOn(videoTrack.enabled);
+        const nextVid = videoTrack.enabled;
+        setIsVideoOn(nextVid);
+        isVideoOnRef.current = nextVid;
+        if (channelRef.current) {
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'peer_media_state',
+            payload: { peerId: myPeerId, isMicOn: isMicOnRef.current, isVideoOn: nextVid },
+          });
+        }
       }
     }
   };
 
-  // Toggle Screen Share
+  // Toggle Screen Share (replaces video track across all peer connections so teammates see your screen!)
   const toggleScreenShare = async () => {
-    if (isScreenSharing) {
-      if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((t) => t.stop());
-      }
+    const restoreCameraTrack = () => {
+      const camTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+      Object.values(peerConnectionsRef.current).forEach((pc) => {
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (videoSender && camTrack) {
+          videoSender.replaceTrack(camTrack).catch(() => {});
+        }
+      });
       if (localVideoRef.current && localStreamRef.current) {
         localVideoRef.current.srcObject = localStreamRef.current;
       }
       setIsScreenSharing(false);
+    };
+
+    if (isScreenSharing) {
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
+      }
+      restoreCameraTrack();
     } else {
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
         screenStreamRef.current = stream;
+        const screenTrack = stream.getVideoTracks()[0];
+
         if (localVideoRef.current) {
           localVideoRef.current.srcObject = stream;
         }
+        if (screenTrack) {
+          Object.values(peerConnectionsRef.current).forEach((pc) => {
+            const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+            if (videoSender) {
+              videoSender.replaceTrack(screenTrack).catch(() => {});
+            }
+          });
+          screenTrack.onended = () => {
+            screenStreamRef.current = null;
+            restoreCameraTrack();
+          };
+        }
         setIsScreenSharing(true);
-        stream.getVideoTracks()[0].onended = () => {
-          setIsScreenSharing(false);
-          if (localVideoRef.current && localStreamRef.current) {
-            localVideoRef.current.srcObject = localStreamRef.current;
-          }
-        };
       } catch (e) {
         console.warn('Screen share canceled:', e);
       }
@@ -696,9 +994,49 @@ export default function MeetingStudioPage() {
     onInterimText: handleInterimTranscriptText,
   });
 
-  // 7. Complete Meeting & Run Gemini + Slack + Jira Pipeline
+  // Host Actions on Participants
+  const handleHostMutePeer = (targetPeerId: string) => {
+    if (!isHost || !channelRef.current) return;
+    channelRef.current.send({
+      type: 'broadcast',
+      event: 'host_mute',
+      payload: { targetPeerId },
+    });
+  };
+
+  const handleHostKickPeer = (targetPeerId: string) => {
+    if (!isHost || !channelRef.current) return;
+    channelRef.current.send({
+      type: 'broadcast',
+      event: 'host_kick',
+      payload: { targetPeerId },
+    });
+    if (peerConnectionsRef.current[targetPeerId]) {
+      peerConnectionsRef.current[targetPeerId].close();
+      delete peerConnectionsRef.current[targetPeerId];
+    }
+    setRemotePeers((prev) => {
+      const copy = { ...prev };
+      delete copy[targetPeerId];
+      return copy;
+    });
+  };
+
+  // Non-Host (or Host "Just Leave") exit without ending call
+  const handleLeaveCallOnly = () => {
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => t.stop());
+    }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+    }
+    router.push('/dashboard');
+  };
+
+  // 7. Host Only: End Meeting For Everyone & Run Gemini + Slack + Jira Pipeline
   const handleEndAndSummarize = async () => {
-    if (isSummarizing) return;
+    if (!isHost || isSummarizing) return;
+    setShowEndMenu(false);
     setIsSummarizing(true);
     setErrorMsg(null);
 
@@ -724,11 +1062,22 @@ export default function MeetingStudioPage() {
         rawText += `${l.speaker}: ${l.text}\n`;
       });
     } else {
-      rawText = `${userName}: Multi-person in-app video meeting session concluded. Duration: ${formatElapsed(elapsedSeconds)}. Discussed architecture updates, backend migrations, and task tracking.`;
+      const mins = Math.floor(elapsedSeconds / 60);
+      const secs = elapsedSeconds % 60;
+      const durText = mins > 0 ? `${mins} min ${secs} sec` : `${secs} sec`;
+      rawText = `${userName}: In-app meeting concluded (${durText}). No spoken audio lines were transcribed during this session.`;
       speakers.add(userName);
     }
 
     try {
+      if (channelRef.current) {
+        channelRef.current.send({
+          type: 'broadcast',
+          event: 'meeting_ended',
+          payload: { meetingId: meeting?.id || meetingId, endedBy: userName },
+        });
+      }
+
       const res = await fetch('/api/summarize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -745,9 +1094,11 @@ export default function MeetingStudioPage() {
         throw new Error(data.error?.message || 'Summarization failed');
       }
 
-      // Stop local camera/mic hardware cleanly before leaving studio
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
       }
       const targetMeetingId = data.data?.meeting_id || meeting?.id || meetingId;
       router.push(`/meetings/${targetMeetingId}?summarized=1`);
@@ -818,6 +1169,12 @@ export default function MeetingStudioPage() {
                 <span className="meet-status-dot-pulse" />
                 {totalPeers > 1 ? `${totalPeers} In Room` : 'Live Studio'}
               </span>
+              {isHost && (
+                <span className="meet-host-badge" title="You are the meeting host">
+                  <Crown size={11} />
+                  <span>Host</span>
+                </span>
+              )}
             </h1>
           </div>
         </div>
@@ -859,28 +1216,55 @@ export default function MeetingStudioPage() {
             <span>Zero Bot Needed</span>
           </div>
 
-          {/* End & Summarize CTA */}
-          <button
-            type="button"
-            onClick={handleEndAndSummarize}
-            disabled={isSummarizing}
-            className="btn-end-summarize"
-            title="Conclude meeting and trigger Gemini AI, Slack, and Jira"
-          >
-            {isSummarizing ? (
-              <>
-                <div style={{ width: 14, height: 14, border: '2px solid #FFF', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 1s linear infinite' }} />
-                <span>Summarizing AI...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles size={14} color="#D1FAE5" />
-                <span>End & Summarize</span>
-              </>
-            )}
-          </button>
+          {/* End & Summarize CTA (Host Only) or Leave Call (Guest) */}
+          {isHost ? (
+            <button
+              type="button"
+              onClick={handleEndAndSummarize}
+              disabled={isSummarizing}
+              className="btn-end-summarize"
+              title="End meeting for all and trigger Gemini AI, Slack, and Jira"
+            >
+              {isSummarizing ? (
+                <>
+                  <div style={{ width: 14, height: 14, border: '2px solid #FFF', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 1s linear infinite' }} />
+                  <span>Summarizing AI...</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles size={14} color="#D1FAE5" />
+                  <span>End & Summarize</span>
+                </>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleLeaveCallOnly}
+              className="meet-mode-btn"
+              title="Leave meeting"
+            >
+              <LogOut size={13} />
+              <span>Leave Call</span>
+            </button>
+          )}
         </div>
       </header>
+
+      {/* Dismissible Room Notice (Host Mute / Ended / Audio-only fallback) */}
+      {roomNotice && (
+        <div className="meet-toast-notice" role="status">
+          <span>{roomNotice}</span>
+          <button
+            type="button"
+            onClick={() => setRoomNotice(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+            aria-label="Dismiss notice"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* 2. Workspace: Video Stage (Left) + Intelligence Drawer (Right) */}
       <div className="meet-workspace">
@@ -923,36 +1307,85 @@ export default function MeetingStudioPage() {
                 </div>
 
                 {/* Remote Peer Tiles (Attendees 2 through 6) */}
-                {remotePeerList.map((peer) => (
-                  <div key={peer.peerId} className="meet-video-tile">
-                    {peer.stream ? (
-                      <video
-                        autoPlay
-                        playsInline
-                        ref={(el) => {
-                          if (el && peer.stream && el.srcObject !== peer.stream) {
-                            el.srcObject = peer.stream;
-                          }
-                        }}
-                        className="meet-video-element"
-                        style={{ transform: 'none' }}
-                      />
-                    ) : (
-                      <div className="meet-video-avatar-fallback">
-                        <div className="meet-avatar-circle">
-                          {peer.name.charAt(0)}
-                        </div>
-                        <span style={{ fontSize: '14px', color: '#94A3B8' }}>Connecting...</span>
-                      </div>
-                    )}
+                {remotePeerList.map((peer) => {
+                  const hasLiveVideo =
+                    peer.isVideoOn !== false &&
+                    Boolean(peer.stream?.getVideoTracks().some((t) => t.readyState === 'live'));
 
-                    <div className="meet-tile-tag">
-                      <div className="meet-waveform-ring" />
-                      <span>{peer.name}</span>
-                      <Mic size={12} color="#10B981" />
+                  return (
+                    <div key={peer.peerId} className="meet-video-tile">
+                      {/* Always render hidden audio stream so remote voices NEVER cut out even if camera is off */}
+                      {peer.stream && (
+                        <audio
+                          autoPlay
+                          playsInline
+                          ref={(el) => {
+                            if (el && peer.stream && el.srcObject !== peer.stream) {
+                              el.srcObject = peer.stream;
+                            }
+                          }}
+                        />
+                      )}
+
+                      {hasLiveVideo && peer.stream ? (
+                        <video
+                          autoPlay
+                          muted
+                          playsInline
+                          ref={(el) => {
+                            if (el && peer.stream && el.srcObject !== peer.stream) {
+                              el.srcObject = peer.stream;
+                            }
+                          }}
+                          className="meet-video-element"
+                          style={{ transform: 'none' }}
+                        />
+                      ) : (
+                        <div className="meet-video-avatar-fallback">
+                          <div className="meet-avatar-circle">
+                            {peer.name.charAt(0).toUpperCase()}
+                          </div>
+                          <span style={{ fontSize: '14px', color: '#94A3B8' }}>
+                            {peer.stream ? 'Camera Off' : 'Connecting...'}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Host Moderation Controls on Remote Tiles */}
+                      {isHost && (
+                        <div className="meet-tile-host-actions">
+                          <button
+                            type="button"
+                            onClick={() => handleHostMutePeer(peer.peerId)}
+                            className="meet-host-action-btn"
+                            title={`Mute ${peer.name}`}
+                          >
+                            <MicOff size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleHostKickPeer(peer.peerId)}
+                            className="meet-host-action-btn"
+                            title={`Remove ${peer.name} from meeting`}
+                          >
+                            <UserX size={14} />
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="meet-tile-tag">
+                        <div className="meet-waveform-ring" />
+                        <span>{peer.name}</span>
+                        {peer.isHost && <Crown size={11} color="#FCD34D" />}
+                        {peer.isMicOn === false ? (
+                          <MicOff size={12} color="#EF4444" />
+                        ) : (
+                          <Mic size={12} color="#10B981" />
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               /* Jitsi Iframe Container */
@@ -1083,15 +1516,49 @@ export default function MeetingStudioPage() {
                 <MessageSquare size={18} />
               </button>
 
-              <button
-                type="button"
-                onClick={handleEndAndSummarize}
-                disabled={isSummarizing}
-                className="meet-control-btn leave"
-                title="End Meeting & Save Summary"
-              >
-                <PhoneOff size={18} />
-              </button>
+              {isHost ? (
+                <div className="meet-end-menu-wrap">
+                  {showEndMenu && (
+                    <div className="meet-end-menu">
+                      <button
+                        type="button"
+                        onClick={handleEndAndSummarize}
+                        disabled={isSummarizing}
+                        className="meet-end-menu-btn danger"
+                      >
+                        <Sparkles size={14} />
+                        <span>End Meeting for All &amp; Summarize</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleLeaveCallOnly}
+                        className="meet-end-menu-btn"
+                      >
+                        <LogOut size={14} />
+                        <span>Just Leave Call</span>
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowEndMenu((prev) => !prev)}
+                    disabled={isSummarizing}
+                    className="meet-control-btn leave"
+                    title="End Meeting or Leave Call"
+                  >
+                    <PhoneOff size={18} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleLeaveCallOnly}
+                  className="meet-control-btn leave"
+                  title="Leave Call"
+                >
+                  <PhoneOff size={18} />
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1339,14 +1806,24 @@ export default function MeetingStudioPage() {
                 <CheckCircle2 size={13} color="#10B981" />
                 <span>Syncs to Jira & Slack</span>
               </span>
-              <button
-                type="button"
-                onClick={handleEndAndSummarize}
-                disabled={isSummarizing}
-                style={{ background: 'none', border: 'none', color: '#10B981', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
-              >
-                End &rarr;
-              </button>
+              {isHost ? (
+                <button
+                  type="button"
+                  onClick={handleEndAndSummarize}
+                  disabled={isSummarizing}
+                  style={{ background: 'none', border: 'none', color: '#10B981', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
+                >
+                  End &rarr;
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleLeaveCallOnly}
+                  style={{ background: 'none', border: 'none', color: '#94A3B8', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
+                >
+                  Leave &rarr;
+                </button>
+              )}
             </div>
           </aside>
         )}

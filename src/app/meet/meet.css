@@ -883,3 +883,123 @@
 .meet-chat-send-btn:not(:disabled):hover {
   background: #4338CA;
 }
+
+/* Host Badge & Remote Participant Controls */
+.meet-host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #FCD34D;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.meet-tile-host-actions {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  z-index: 12;
+}
+
+.meet-video-tile:hover .meet-tile-host-actions {
+  opacity: 1;
+}
+
+.meet-host-action-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(11, 14, 20, 0.85);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #E2E8F0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.meet-host-action-btn:hover {
+  background: rgba(239, 68, 68, 0.25);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #FCA5A5;
+}
+
+/* Host Leave / End-for-All Popover */
+.meet-end-menu-wrap {
+  position: relative;
+}
+
+.meet-end-menu {
+  position: absolute;
+  bottom: 56px;
+  right: 0;
+  width: 240px;
+  background: #11151F;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 40;
+}
+
+.meet-end-menu-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: #E2E8F0;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 0.15s ease;
+}
+
+.meet-end-menu-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.meet-end-menu-btn.danger {
+  color: #FCA5A5;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.meet-end-menu-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.22);
+}
+
+.meet-toast-notice {
+  position: fixed;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  background: #131826;
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  color: #E0E7FF;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
