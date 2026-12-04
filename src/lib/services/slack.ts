@@ -2,6 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { Meeting, Summary, ActionItem } from '@/types/database';
+import { getPublicAppUrl } from '@/lib/utils/app-url';
 
 export interface SlackBroadcastResult {
   success: boolean;
@@ -41,7 +42,7 @@ export async function broadcastSummaryToSlack(
   console.log(`[SLACK_BROADCAST] Target Slack Webhook: ${webhookUrl}`);
   const isDemo = !webhookUrl || webhookUrl.includes('placeholder') || !webhookUrl.startsWith('http');
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+  const appUrl = getPublicAppUrl();
   const meetingDetailUrl = `${appUrl}/meetings/${meeting.id}`;
 
   const decisionsText =

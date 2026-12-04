@@ -3,6 +3,8 @@ import { getTranscriptByMeetingId, getMeetingsList } from '@/lib/services/meetin
 import { answerQuestionOverTranscript } from '@/lib/services/embeddings';
 import { z } from 'zod';
 
+export const maxDuration = 60;
+
 const qaRequestSchema = z.object({
   query: z.string().min(2, 'Query must be at least 2 characters long'),
   meeting_id: z.string().optional(),

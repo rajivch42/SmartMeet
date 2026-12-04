@@ -4,6 +4,8 @@ import { upsertMeetings, clearInMemoryDemoMeetings } from '@/lib/services/meetin
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 
+export const maxDuration = 60;
+
 export async function POST(request: NextRequest) {
   try {
     const supabase = createServerSupabaseClient();

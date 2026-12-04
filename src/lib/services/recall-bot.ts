@@ -1,5 +1,6 @@
 // Recall.ai Meeting Bot Service
 import { Transcript } from '@/types/database';
+import { getPublicAppUrl } from '@/lib/utils/app-url';
 
 export interface DispatchBotParams {
   meetingUrl: string;
@@ -43,7 +44,7 @@ export async function dispatchRecallBot({
   }
 
   try {
-    const appUrl = (process.env.NEXT_PUBLIC_APP_URL || '').trim();
+    const appUrl = getPublicAppUrl();
     const isLocalhost = appUrl.includes('localhost') || appUrl.includes('127.0.0.1');
     const isValidPublicHttps = appUrl.startsWith('https://') && !isLocalhost;
     

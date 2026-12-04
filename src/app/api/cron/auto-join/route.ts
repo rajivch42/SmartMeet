@@ -4,6 +4,7 @@ import { getCaptureProvider } from '@/lib/services/capture';
 import { generateDemoTranscript } from '@/lib/services/recall-bot';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   return handleAutoJoin(request);

@@ -11,6 +11,8 @@ import { summarizeMeetingTranscript } from '@/lib/services/llm-summarizer';
 import { broadcastSummaryToSlack } from '@/lib/services/slack';
 import { z } from 'zod';
 
+export const maxDuration = 60;
+
 const syncSchema = z.object({
   meeting_id: z.string().min(1, 'Meeting ID is required'),
 });

@@ -110,7 +110,10 @@ export default function SettingsPage() {
         if (jiraApiToken.trim().length > 0) {
           setHasValidToken(true);
         }
-        setStatusMessage({ type: 'success', text: 'Integration parameters updated in environment store successfully.' });
+        setStatusMessage({
+          type: 'success',
+          text: json.message || 'Integration parameters updated successfully.',
+        });
       } else {
         setStatusMessage({ type: 'error', text: json.error?.message || 'Failed to save settings.' });
       }

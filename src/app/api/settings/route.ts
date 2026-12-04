@@ -23,21 +23,37 @@ function readEnvLocal(): Record<string, string> {
   return env;
 }
 
-function updateEnvLocal(updates: Record<string, string>) {
-  const envPath = path.resolve(process.cwd(), '.env.local');
-  let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-
+function updateEnvLocal(updates: Record<string, string>): boolean {
   Object.entries(updates).forEach(([key, value]) => {
     process.env[key] = value;
-    const regex = new RegExp(`^${key}=.*$`, 'm');
-    if (regex.test(content)) {
-      content = content.replace(regex, `${key}=${value}`);
-    } else {
-      content += `\n${key}=${value}`;
-    }
   });
 
-  fs.writeFileSync(envPath, content, 'utf8');
+  if (process.env.VERCEL === '1') {
+    return false;
+  }
+
+  try {
+    const envPath = path.resolve(process.cwd(), '.env.local');
+    let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+
+    Object.entries(updates).forEach(([key, value]) => {
+      const regex = new RegExp(`^${key}=.*$`, 'm');
+      if (regex.test(content)) {
+        content = content.replace(regex, `${key}=${value}`);
+      } else {
+        content += `\n${key}=${value}`;
+      }
+    });
+
+    fs.writeFileSync(envPath, content, 'utf8');
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+      return false;
+    }
+    throw err;
+  }
 }
 
 export async function GET() {
@@ -71,11 +87,14 @@ export async function POST(request: NextRequest) {
     }
     if (body.slack_webhook_url) updates.SLACK_WEBHOOK_URL = body.slack_webhook_url.trim();
 
-    updateEnvLocal(updates);
+    const persistedToEnvFile = updateEnvLocal(updates);
 
     return NextResponse.json({
       success: true,
-      message: 'Integration settings saved successfully to .env.local!',
+      persistedToEnvFile,
+      message: persistedToEnvFile
+        ? 'Integration settings saved successfully to .env.local!'
+        : 'Applied for the active runtime. On Vercel, manage permanent values in Project Settings → Environment Variables.',
     });
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : 'Failed to save settings';

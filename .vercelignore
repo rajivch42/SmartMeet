@@ -1,0 +1,7 @@
+bot-worker
+Requirements
+Requirements.zip
+.env.local
+.env*.local
+.next
+node_modules

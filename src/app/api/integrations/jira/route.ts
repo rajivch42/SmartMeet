@@ -10,6 +10,8 @@ import { createJiraIssue, syncJiraIssueStatus } from '@/lib/services/jira';
 import { ActionItem } from '@/types/database';
 import { z } from 'zod';
 
+export const maxDuration = 60;
+
 const jiraSyncSchema = z.object({
   meeting_id: z.string().optional(),
   action_item_id: z.string().optional(),

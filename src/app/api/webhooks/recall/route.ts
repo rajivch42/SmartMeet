@@ -9,6 +9,8 @@ import {
 import { summarizeMeetingTranscript } from '@/lib/services/llm-summarizer';
 import { broadcastSummaryToSlack } from '@/lib/services/slack';
 
+export const maxDuration = 60;
+
 export async function POST(request: NextRequest) {
   try {
     const payload = await request.json();

@@ -91,6 +91,7 @@ function mergeSpeakerTurn(prev: TranscriptLine[], incoming: TranscriptLine): Tra
 
 interface RemotePeer {
   peerId: string;
+  userId?: string;
   name: string;
   isHost?: boolean;
   isMicOn?: boolean;
@@ -204,6 +205,7 @@ export default function MeetingStudioPage() {
 
   const userNameRef = useRef(userName);
   userNameRef.current = userName;
+  const currentUserIdRef = useRef<string | null>(null);
   const isHostRef = useRef(isHost);
   isHostRef.current = isHost;
   const isMicOnRef = useRef(isMicOn);
@@ -237,6 +239,7 @@ export default function MeetingStudioPage() {
       if (!active) return;
       setUserName(resolvedName);
       userNameRef.current = resolvedName;
+      currentUserIdRef.current = resolvedUserId;
 
       try {
         setLoadingMeeting(true);
@@ -494,9 +497,50 @@ export default function MeetingStudioPage() {
     const supabase = createClient();
     const cleanRoom = meetingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
     const channel = supabase.channel(`meet:${cleanRoom}`, {
-      config: { broadcast: { self: false } },
+      config: {
+        broadcast: { self: false },
+        presence: { key: myPeerId },
+      },
     });
     channelRef.current = channel;
+
+    const peerUserMap: Record<string, string> = {};
+    const disconnectTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+
+    const removePeer = (targetId: string) => {
+      if (!targetId || targetId === myPeerId) return;
+      if (disconnectTimers[targetId]) {
+        clearTimeout(disconnectTimers[targetId]);
+        delete disconnectTimers[targetId];
+      }
+      delete peerUserMap[targetId];
+      if (peerConnectionsRef.current[targetId]) {
+        try {
+          peerConnectionsRef.current[targetId].close();
+        } catch {}
+        delete peerConnectionsRef.current[targetId];
+      }
+      setRemotePeers((prev) => {
+        if (!prev[targetId]) return prev;
+        const copy = { ...prev };
+        delete copy[targetId];
+        return copy;
+      });
+      setPeerInterims((prev) => {
+        if (!prev[targetId]) return prev;
+        const copy = { ...prev };
+        delete copy[targetId];
+        return copy;
+      });
+    };
+
+    const evictSameUserGhosts = (remoteUserId: string | undefined | null, activePeerId: string) => {
+      if (!remoteUserId) return;
+      const stalePeerIds = Object.entries(peerUserMap)
+        .filter(([id, uId]) => uId === remoteUserId && id !== activePeerId)
+        .map(([id]) => id);
+      stalePeerIds.forEach((oldId) => removePeer(oldId));
+    };
 
     // Helper: Create Peer Connection for a remote peer with deterministic glare-free offer rule
     const createPeerConn = (
@@ -504,33 +548,58 @@ export default function MeetingStudioPage() {
       peerName: string,
       peerIsHost = false,
       peerMicOn = true,
-      peerVideoOn = true
+      peerVideoOn = true,
+      peerUserId?: string
     ) => {
+      evictSameUserGhosts(peerUserId, targetPeerId);
+      if (peerUserId) {
+        peerUserMap[targetPeerId] = peerUserId;
+      }
+
+      const mergeWithoutSameUserGhosts = (prev: Record<string, RemotePeer>) => {
+        if (!peerUserId) return prev;
+        const next: Record<string, RemotePeer> = {};
+        for (const [id, peer] of Object.entries(prev)) {
+          if (id === targetPeerId || peer.userId !== peerUserId) {
+            next[id] = peer;
+          }
+        }
+        return next;
+      };
+
       if (peerConnectionsRef.current[targetPeerId]) {
-        setRemotePeers((prev) => ({
-          ...prev,
+        setRemotePeers((prev) => {
+          const cleaned = mergeWithoutSameUserGhosts(prev);
+          return {
+            ...cleaned,
+            [targetPeerId]: {
+              ...cleaned[targetPeerId],
+              peerId: targetPeerId,
+              userId: peerUserId || cleaned[targetPeerId]?.userId,
+              name: peerName || cleaned[targetPeerId]?.name || 'Participant',
+              isHost: peerIsHost,
+              isMicOn: peerMicOn,
+              isVideoOn: peerVideoOn,
+            },
+          };
+        });
+        return peerConnectionsRef.current[targetPeerId];
+      }
+
+      setRemotePeers((prev) => {
+        const cleaned = mergeWithoutSameUserGhosts(prev);
+        return {
+          ...cleaned,
           [targetPeerId]: {
-            ...prev[targetPeerId],
             peerId: targetPeerId,
-            name: peerName || prev[targetPeerId]?.name || 'Participant',
+            userId: peerUserId,
+            name: peerName || 'Participant',
             isHost: peerIsHost,
             isMicOn: peerMicOn,
             isVideoOn: peerVideoOn,
           },
-        }));
-        return peerConnectionsRef.current[targetPeerId];
-      }
-
-      setRemotePeers((prev) => ({
-        ...prev,
-        [targetPeerId]: {
-          peerId: targetPeerId,
-          name: peerName || 'Participant',
-          isHost: peerIsHost,
-          isMicOn: peerMicOn,
-          isVideoOn: peerVideoOn,
-        },
-      }));
+        };
+      });
 
       const pc = new RTCPeerConnection(getIceServers());
       peerConnectionsRef.current[targetPeerId] = pc;
@@ -574,6 +643,7 @@ export default function MeetingStudioPage() {
             ...prev,
             [targetPeerId]: {
               peerId: targetPeerId,
+              userId: existing?.userId || peerUserId,
               name: existing?.name || peerName || 'Participant',
               isHost: existing?.isHost ?? peerIsHost,
               isMicOn: existing?.isMicOn ?? peerMicOn,
@@ -584,13 +654,57 @@ export default function MeetingStudioPage() {
         });
       };
 
-      pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === 'failed' && shouldOffer) {
+      const handleConnStateChange = () => {
+        const connState = pc.connectionState;
+        const iceState = pc.iceConnectionState;
+
+        if (connState === 'connected' || iceState === 'connected' || iceState === 'completed') {
+          if (disconnectTimers[targetPeerId]) {
+            clearTimeout(disconnectTimers[targetPeerId]);
+            delete disconnectTimers[targetPeerId];
+          }
+          return;
+        }
+
+        if (connState === 'closed') {
+          removePeer(targetPeerId);
+          return;
+        }
+
+        if (iceState === 'failed' && shouldOffer) {
           try {
             pc.restartIce();
           } catch {}
         }
+
+        if (
+          connState === 'disconnected' ||
+          connState === 'failed' ||
+          iceState === 'disconnected' ||
+          iceState === 'failed'
+        ) {
+          if (!disconnectTimers[targetPeerId]) {
+            disconnectTimers[targetPeerId] = setTimeout(() => {
+              delete disconnectTimers[targetPeerId];
+              const latestConn = pc.connectionState;
+              const latestIce = pc.iceConnectionState;
+              if (
+                latestConn === 'disconnected' ||
+                latestConn === 'failed' ||
+                latestConn === 'closed' ||
+                latestIce === 'disconnected' ||
+                latestIce === 'failed' ||
+                latestIce === 'closed'
+              ) {
+                removePeer(targetPeerId);
+              }
+            }, 6000);
+          }
+        }
       };
+
+      pc.oniceconnectionstatechange = handleConnStateChange;
+      pc.onconnectionstatechange = handleConnStateChange;
 
       // Deterministic offerer: only the peer with lexicographically higher peerId sends the initial offer
       if (shouldOffer) {
@@ -603,6 +717,7 @@ export default function MeetingStudioPage() {
               payload: {
                 from: myPeerId,
                 to: targetPeerId,
+                userId: currentUserIdRef.current,
                 name: userNameRef.current,
                 isHost: isHostRef.current,
                 sdp: pc.localDescription,
@@ -619,6 +734,7 @@ export default function MeetingStudioPage() {
       .on('broadcast', { event: 'peer_join' }, ({ payload }) => {
         const {
           peerId: remoteId,
+          userId: remoteUserId,
           name: remoteName,
           isHost: remoteIsHost,
           isMicOn: remoteMic,
@@ -639,6 +755,7 @@ export default function MeetingStudioPage() {
           payload: {
             to: remoteId,
             peerId: myPeerId,
+            userId: currentUserIdRef.current,
             name: userNameRef.current,
             isHost: isHostRef.current,
             isMicOn: isMicOnRef.current,
@@ -646,12 +763,20 @@ export default function MeetingStudioPage() {
           },
         });
 
-        createPeerConn(remoteId, remoteName, Boolean(remoteIsHost), remoteMic ?? true, remoteVideo ?? true);
+        createPeerConn(
+          remoteId,
+          remoteName,
+          Boolean(remoteIsHost),
+          remoteMic ?? true,
+          remoteVideo ?? true,
+          remoteUserId
+        );
       })
       .on('broadcast', { event: 'peer_welcome' }, ({ payload }) => {
         if (!payload || payload.to !== myPeerId) return;
         const {
           peerId: remoteId,
+          userId: remoteUserId,
           name: remoteName,
           isHost: remoteIsHost,
           isMicOn: remoteMic,
@@ -664,15 +789,30 @@ export default function MeetingStudioPage() {
           isHostRef.current = false;
         }
 
-        createPeerConn(remoteId, remoteName, Boolean(remoteIsHost), remoteMic ?? true, remoteVideo ?? true);
+        createPeerConn(
+          remoteId,
+          remoteName,
+          Boolean(remoteIsHost),
+          remoteMic ?? true,
+          remoteVideo ?? true,
+          remoteUserId
+        );
       })
       .on('broadcast', { event: 'signal' }, async ({ payload }) => {
-        const { from, to, sdp, candidate, name: remoteName, isHost: remoteIsHost } = payload;
+        const { from, to, sdp, candidate, userId: remoteUserId, name: remoteName, isHost: remoteIsHost } = payload;
         if (to !== myPeerId) return;
 
+        evictSameUserGhosts(remoteUserId, from);
         let pc = peerConnectionsRef.current[from];
         if (!pc) {
-          pc = createPeerConn(from, remoteName || 'Participant', Boolean(remoteIsHost));
+          pc = createPeerConn(
+            from,
+            remoteName || 'Participant',
+            Boolean(remoteIsHost),
+            true,
+            true,
+            remoteUserId
+          );
         }
 
         if (sdp) {
@@ -687,6 +827,7 @@ export default function MeetingStudioPage() {
                 payload: {
                   from: myPeerId,
                   to: from,
+                  userId: currentUserIdRef.current,
                   name: userNameRef.current,
                   isHost: isHostRef.current,
                   sdp: pc.localDescription,
@@ -784,44 +925,78 @@ export default function MeetingStudioPage() {
         }
       })
       .on('broadcast', { event: 'peer_leave' }, ({ payload }) => {
-        const { peerId: leftId } = payload;
-        if (peerConnectionsRef.current[leftId]) {
-          peerConnectionsRef.current[leftId].close();
-          delete peerConnectionsRef.current[leftId];
+        if (payload?.peerId) {
+          removePeer(payload.peerId);
         }
-        setRemotePeers((prev) => {
-          const copy = { ...prev };
-          delete copy[leftId];
-          return copy;
-        });
-        setPeerInterims((prev) => {
-          const copy = { ...prev };
-          delete copy[leftId];
-          return copy;
-        });
       })
-      .subscribe((status) => {
+      .on('presence', { event: 'join' }, ({ key, newPresences }) => {
+        const joinedList = (newPresences || []) as Array<{ peerId?: string; userId?: string }>;
+        for (const p of joinedList) {
+          const joinedPeerId = p?.peerId || key;
+          if (joinedPeerId && joinedPeerId !== myPeerId && p?.userId) {
+            evictSameUserGhosts(p.userId, joinedPeerId);
+          }
+        }
+      })
+      .on('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+        if (key && key !== myPeerId) {
+          removePeer(key);
+        }
+        const leftList = (leftPresences || []) as Array<{ peerId?: string }>;
+        for (const p of leftList) {
+          if (p?.peerId && p.peerId !== myPeerId) {
+            removePeer(p.peerId);
+          }
+        }
+      })
+      .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
           channel.send({
             type: 'broadcast',
             event: 'peer_join',
             payload: {
               peerId: myPeerId,
+              userId: currentUserIdRef.current,
               name: userNameRef.current,
               isHost: isHostRef.current,
               isMicOn: isMicOnRef.current,
               isVideoOn: isVideoOnRef.current,
             },
           });
+          try {
+            await channel.track({
+              peerId: myPeerId,
+              userId: currentUserIdRef.current,
+              name: userNameRef.current,
+            });
+          } catch {}
         }
       });
 
+    let hasSentLeave = false;
+    const sendLeave = () => {
+      if (hasSentLeave) return;
+      hasSentLeave = true;
+      try {
+        channel.send({
+          type: 'broadcast',
+          event: 'peer_leave',
+          payload: { peerId: myPeerId },
+        });
+      } catch {}
+      try {
+        channel.untrack();
+      } catch {}
+    };
+
+    window.addEventListener('pagehide', sendLeave);
+    window.addEventListener('beforeunload', sendLeave);
+
     return () => {
-      channel.send({
-        type: 'broadcast',
-        event: 'peer_leave',
-        payload: { peerId: myPeerId },
-      });
+      window.removeEventListener('pagehide', sendLeave);
+      window.removeEventListener('beforeunload', sendLeave);
+      Object.values(disconnectTimers).forEach((timer) => clearTimeout(timer));
+      sendLeave();
       supabase.removeChannel(channel);
       Object.values(peerConnectionsRef.current).forEach((pc) => pc.close());
       peerConnectionsRef.current = {};
