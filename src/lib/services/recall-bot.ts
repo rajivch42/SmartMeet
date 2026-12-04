@@ -20,6 +20,29 @@ export function isRecallDemoMode(): boolean {
   return !apiKey || apiKey === 'placeholder-recall-key' || apiKey.includes('placeholder') || apiKey.length < 10;
 }
 
+export function extractRecallBotStatus(botData: Record<string, unknown> | null): {
+  code: string | undefined;
+  subCode: string | null;
+} {
+  if (!botData) return { code: undefined, subCode: null };
+
+  const statusChanges = Array.isArray(botData.status_changes)
+    ? (botData.status_changes as Array<Record<string, unknown>>)
+    : [];
+  if (statusChanges.length > 0) {
+    const latest = statusChanges[statusChanges.length - 1];
+    const code = typeof latest?.code === 'string' ? latest.code : undefined;
+    const subCode = typeof latest?.sub_code === 'string' ? latest.sub_code : null;
+    if (code) return { code, subCode };
+  }
+
+  const directStatus = botData.status as Record<string, unknown> | undefined;
+  return {
+    code: typeof directStatus?.code === 'string' ? directStatus.code : undefined,
+    subCode: typeof directStatus?.sub_code === 'string' ? directStatus.sub_code : null,
+  };
+}
+
 /**
  * Dispatches a Recall.ai bot to join a Google Meet room.
  * Validates webhook URLs to prevent 403 request_blocked on localhost.
@@ -59,6 +82,7 @@ export async function dispatchRecallBot({
     const payload: Record<string, unknown> = {
       meeting_url: meetingUrl,
       bot_name: botName,
+      ...(meetingId ? { metadata: { meeting_id: meetingId } } : {}),
       recording_config: {
         transcript: {
           provider: {
@@ -104,10 +128,11 @@ export async function dispatchRecallBot({
 
     const data = await response.json();
     console.log(`[RECALL_BOT] Bot created successfully! ID: ${data.id}`);
+    const latestStatus = extractRecallBotStatus(data);
 
     return {
       botId: data.id,
-      status: data.status?.code || 'bot_dispatched',
+      status: latestStatus.code || 'bot_dispatched',
       meetingUrl,
       isRealBot: true,
     };
@@ -156,6 +181,7 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
   raw_text: string;
   speakers: string[];
   duration_seconds: number;
+  isEmptyDone?: boolean;
 } | null> {
   const apiKey = process.env.RECALL_AI_API_KEY;
   if (!apiKey || isRecallDemoMode() || botId.startsWith('recall-bot-')) {
@@ -168,50 +194,11 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
     : 'https://api.recall.ai/api/v1';
 
   try {
-    // 1. Check dedicated bot transcript endpoint
-    try {
-      const response = await fetch(`${baseUrl}/bot/${botId}/transcript/`, {
-        headers: {
-          Authorization: `Token ${apiKey}`,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-
-      if (response.ok) {
-        let transcriptData = await response.json();
-
-        if (transcriptData && typeof transcriptData === 'object' && !Array.isArray(transcriptData)) {
-          const obj = transcriptData as Record<string, unknown>;
-          const innerData = obj.data as Record<string, unknown> | undefined;
-          const downloadUrl = (innerData?.download_url || obj.download_url) as string | undefined;
-          if (typeof downloadUrl === 'string') {
-            const dlRes = await fetch(downloadUrl);
-            if (dlRes.ok) {
-              transcriptData = await dlRes.json();
-            }
-          }
-        }
-
-        if (Array.isArray(transcriptData) && transcriptData.length > 0) {
-          return parseRecallTranscript(transcriptData);
-        } else if (
-          transcriptData &&
-          typeof transcriptData === 'object' &&
-          Array.isArray((transcriptData as Record<string, unknown>).parts)
-        ) {
-          return parseRecallTranscript((transcriptData as Record<string, unknown>).parts as Record<string, unknown>[]);
-        }
-      }
-    } catch {
-      // Continue to recording lookup
-    }
-
-    // 2. Inspect bot details and recordings
+    // 1. Inspect bot details and recordings directly (v1 bot object holds status_changes + recordings)
     const botData = await getRecallBotDetails(botId);
     if (!botData) return null;
 
-    // Check inline bot transcript
+    // Check inline bot transcript if provided
     if (Array.isArray(botData.transcript) && botData.transcript.length > 0) {
       return parseRecallTranscript(botData.transcript as Record<string, unknown>[]);
     }
@@ -221,21 +208,44 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
       const recId = rec.id as string;
       if (!recId) continue;
 
+      const startedAt = typeof rec.started_at === 'string' ? new Date(rec.started_at).getTime() : 0;
+      const completedAt = typeof rec.completed_at === 'string' ? new Date(rec.completed_at).getTime() : 0;
+      const approxDuration =
+        startedAt && completedAt && completedAt > startedAt
+          ? Math.max(1, Math.round((completedAt - startedAt) / 1000))
+          : 0;
+
       // Check media shortcuts transcript
       const shortcuts = rec.media_shortcuts as Record<string, unknown> | undefined;
       const msTranscript = shortcuts?.transcript as Record<string, unknown> | undefined;
+      const msStatusCode = (msTranscript?.status as Record<string, unknown> | undefined)?.code as string | undefined;
       const msDlUrl = (msTranscript?.data as Record<string, unknown> | undefined)?.download_url as string | undefined;
+
       if (msDlUrl) {
         const dlRes = await fetch(msDlUrl);
         if (dlRes.ok) {
           const tData = await dlRes.json();
-          if (Array.isArray(tData) && tData.length > 0) {
-            return parseRecallTranscript(tData);
+          if (Array.isArray(tData)) {
+            if (tData.length > 0) {
+              return parseRecallTranscript(tData);
+            }
+            if (msStatusCode === 'done') {
+              return { raw_text: '', speakers: [], duration_seconds: approxDuration, isEmptyDone: true };
+            }
           }
         }
       }
 
+      if (msStatusCode === 'failed') {
+        return { raw_text: '', speakers: [], duration_seconds: approxDuration, isEmptyDone: true };
+      }
+
+      if (msStatusCode === 'processing' || msStatusCode === 'in_progress') {
+        return null;
+      }
+
       // Check existing transcript jobs for this recording
+      let hasExistingJob = Boolean(msTranscript);
       try {
         const jobsRes = await fetch(`${baseUrl}/transcript/?recording_id=${recId}`, {
           headers: {
@@ -248,6 +258,8 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
         if (jobsRes.ok) {
           const jobsData = await jobsRes.json();
           const results = Array.isArray(jobsData?.results) ? (jobsData.results as Record<string, unknown>[]) : [];
+          if (results.length > 0) hasExistingJob = true;
+
           for (const job of results) {
             const statusCode = (job?.status as Record<string, unknown> | undefined)?.code;
             const dlUrl = (job?.data as Record<string, unknown> | undefined)?.download_url as string | undefined;
@@ -255,10 +267,16 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
               const dlRes = await fetch(dlUrl);
               if (dlRes.ok) {
                 const tData = await dlRes.json();
-                if (Array.isArray(tData) && tData.length > 0) {
-                  return parseRecallTranscript(tData);
+                if (Array.isArray(tData)) {
+                  if (tData.length > 0) {
+                    return parseRecallTranscript(tData);
+                  }
+                  return { raw_text: '', speakers: [], duration_seconds: approxDuration, isEmptyDone: true };
                 }
               }
+            }
+            if (statusCode === 'processing' || statusCode === 'in_progress') {
+              return null;
             }
           }
         }
@@ -266,9 +284,9 @@ export async function fetchRecallBotTranscript(botId: string): Promise<{
         console.warn(`[RECALL_BOT] Warning querying transcript jobs for ${recId}:`, err);
       }
 
-      // If recording is completed and no transcript exists yet, automatically initiate async transcription!
+      // If recording is completed and no transcript job exists yet, trigger async transcription once
       const recStatus = (rec.status as Record<string, unknown> | undefined)?.code;
-      if (recStatus === 'done') {
+      if (recStatus === 'done' && !hasExistingJob) {
         console.log(`[RECALL_BOT] Triggering async transcription job for recording ${recId}...`);
         try {
           const createRes = await fetch(`${baseUrl}/recording/${recId}/create_transcript/`, {

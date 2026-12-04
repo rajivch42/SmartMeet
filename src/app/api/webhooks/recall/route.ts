@@ -1,13 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import {
-  saveTranscript,
-  updateMeetingStatus,
-  getMeetingById,
-  saveSummary,
-  saveActionItems,
-} from '@/lib/services/meeting-store';
-import { summarizeMeetingTranscript } from '@/lib/services/llm-summarizer';
-import { broadcastSummaryToSlack } from '@/lib/services/slack';
+import { updateMeetingStatus, getMeetingById } from '@/lib/services/meeting-store';
+import { fetchRecallBotTranscript } from '@/lib/services/recall-bot';
+import { finalizeRecallMeeting } from '@/lib/services/recall-sync';
 
 export const maxDuration = 60;
 
@@ -27,10 +21,39 @@ export async function POST(request: NextRequest) {
 
     if (event === 'bot.status_change') {
       const code = payload.data?.status?.code;
+      const subCode = payload.data?.status?.sub_code;
       if (code === 'in_call_recording' || code === 'in_call_not_recording') {
         await updateMeetingStatus(meetingId, 'in_progress', botData?.id);
-      } else if (code === 'fatal' || code === 'call_ended') {
-        // Handled upon transcript delivery
+      } else if (
+        code === 'fatal' ||
+        code === 'analysis_failed' ||
+        (code === 'call_ended' &&
+          (subCode === 'timeout_exceeded_waiting_room' ||
+            subCode === 'bot_kicked_from_waiting_room' ||
+            subCode === 'cannot_join_meeting'))
+      ) {
+        await updateMeetingStatus(
+          meetingId,
+          'failed',
+          botData?.id,
+          `Bot ended (${subCode || code}) before recording.`
+        );
+      } else if ((code === 'done' || code === 'recording_done') && botData?.id) {
+        const meeting = await getMeetingById(meetingId);
+        if (meeting && meeting.status !== 'summarized' && meeting.status !== 'transcribed') {
+          const transcript = await fetchRecallBotTranscript(botData.id);
+          if (transcript && (transcript.raw_text.length > 0 || transcript.isEmptyDone)) {
+            await finalizeRecallMeeting({
+              meeting,
+              botId: botData.id,
+              rawText: transcript.raw_text,
+              speakers: transcript.speakers,
+              durationSeconds: transcript.duration_seconds,
+              isEmptyDone: transcript.isEmptyDone,
+              subCode,
+            });
+          }
+        }
       }
     } else if (event === 'transcript.done' || event === 'bot.transcription') {
       // Ingest the completed transcript payload
@@ -50,55 +73,15 @@ export async function POST(request: NextRequest) {
       }
 
       if (fullText.length > 0) {
-        await saveTranscript({
-          meeting_id: meetingId,
-          raw_text: fullText,
-          speakers: Array.from(speakerSet),
-          duration_seconds: payload.data?.duration || 0,
-        });
-
-        await updateMeetingStatus(meetingId, 'transcribed', botData?.id);
-
-        // Automatically trigger AI summarization & Slack broadcast in background
-        try {
-          const meeting = await getMeetingById(meetingId);
-          if (meeting) {
-            const summaryResult = await summarizeMeetingTranscript(
-              fullText,
-              meeting.attendees || []
-            );
-
-            const savedSummary = await saveSummary({
-              meeting_id: meetingId,
-              executive_summary: summaryResult.executive_summary,
-              decisions: summaryResult.decisions,
-              discussion_points: summaryResult.discussion_points,
-            });
-
-            const savedActionItems = await saveActionItems(
-              meetingId,
-              summaryResult.action_items.map((item: any) => ({
-                meeting_id: meetingId,
-                title: item.title,
-                description: item.description || null,
-                assignee_name: item.assignee_name || null,
-                assignee_email: item.assignee_email || null,
-                due_date: item.due_date || null,
-                priority: (item.priority as 'low' | 'medium' | 'high') || 'medium',
-                status: 'pending',
-              }))
-            );
-
-            await updateMeetingStatus(meetingId, 'summarized', botData?.id);
-
-            try {
-              await broadcastSummaryToSlack(meeting, savedSummary, savedActionItems);
-            } catch (slackErr) {
-              console.warn('[RECALL_WEBHOOK] Slack broadcast error:', slackErr);
-            }
-          }
-        } catch (sumErr) {
-          console.error('[RECALL_WEBHOOK] AI Summarization error:', sumErr);
+        const meeting = await getMeetingById(meetingId);
+        if (meeting && meeting.status !== 'summarized') {
+          await finalizeRecallMeeting({
+            meeting,
+            botId: botData?.id || meeting.recall_bot_id || 'recall-webhook',
+            rawText: fullText,
+            speakers: Array.from(speakerSet),
+            durationSeconds: payload.data?.duration || 0,
+          });
         }
       }
     }

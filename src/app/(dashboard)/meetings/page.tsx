@@ -317,6 +317,13 @@ export default function MeetingsPage() {
                               <span className="meetings-gray-dot" />
                               <span style={{ color: '#7F8AA0' }}>Meeting time passed (not attended)</span>
                             </>
+                          ) : m.status === 'failed' ? (
+                            <>
+                              <span className="meetings-gray-dot" style={{ background: '#EF4444' }} />
+                              <span style={{ color: '#F87171' }}>
+                                {m.error_message || 'Bot ended without capturing audio'}
+                              </span>
+                            </>
                           ) : (
                             <>
                               <span className="meetings-amber-dot" />
