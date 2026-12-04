@@ -33,14 +33,14 @@ export default function LoginPage() {
     setSuccessMessage(null);
     try {
       const nextTarget = getRedirectTarget();
-      const redirectUrl = `${window.location.origin}/callback?next=${encodeURIComponent(nextTarget)}`;
+      document.cookie = `auth_next=${encodeURIComponent(nextTarget)}; path=/; max-age=600; SameSite=Lax`;
+      const redirectUrl = `${window.location.origin}/callback`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
           redirectTo: redirectUrl,
           queryParams: {
             access_type: 'offline',
-            prompt: 'consent',
           },
           scopes: 'https://www.googleapis.com/auth/calendar.readonly',
         },

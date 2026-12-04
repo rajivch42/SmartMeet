@@ -130,7 +130,8 @@ export default function SettingsPage() {
       setConnectingGoogle(true);
       setStatusMessage(null);
       const supabase = createClient();
-      const redirectUrl = `${window.location.origin}/callback?next=/settings`;
+      document.cookie = `auth_next=${encodeURIComponent('/settings')}; path=/; max-age=600; SameSite=Lax`;
+      const redirectUrl = `${window.location.origin}/callback`;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
