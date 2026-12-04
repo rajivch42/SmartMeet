@@ -15,6 +15,7 @@ import {
   AlertCircle,
   RefreshCw,
   Video,
+  X,
 } from 'lucide-react';
 import { useDashboard } from '@/lib/context/DashboardContext';
 import { Meeting, Summary, Transcript, ActionItem } from '@/types/database';
@@ -34,7 +35,7 @@ export default function MeetingDetailPage() {
   const params = useParams();
   const router = useRouter();
   const meetingId = params.id as string;
-  const { pushTaskToJira, refreshAll } = useDashboard();
+  const { pushTaskToJira, refreshAll, dispatchBot, dispatchingBotId } = useDashboard();
 
   // Selected Tab inside the Right Intelligence Card
   const [activeTab, setActiveTab] = useState<'summary' | 'tasks' | 'ask'>('summary');
@@ -93,6 +94,19 @@ export default function MeetingDetailPage() {
   useEffect(() => {
     if (meetingId) {
       loadMeetingData();
+    }
+    if (typeof window !== 'undefined') {
+      const search = new URLSearchParams(window.location.search);
+      if (search.get('summarized') === '1') {
+        refreshAll();
+        setStatusMsg({
+          type: 'success',
+          text: 'Meeting ended & summarized! AI summary, decisions, action items & Slack recap are ready.',
+        });
+        window.history.replaceState({}, '', `/meetings/${meetingId}`);
+        const timer = setTimeout(() => setStatusMsg(null), 6500);
+        return () => clearTimeout(timer);
+      }
     }
   }, [meetingId]);
 
@@ -470,8 +484,33 @@ export default function MeetingDetailPage() {
           </div>
         </div>
 
-        {/* Action Buttons: Post to Slack + Push to Jira */}
+        {/* Action Buttons: Send Bot + Post to Slack + Push to Jira */}
         <div className="mdetail-actions-row">
+          {meeting.status !== 'summarized' && (
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await dispatchBot(meeting.id);
+                setStatusMsg({
+                  type: res.success ? 'success' : 'error',
+                  text: res.message || (res.success ? 'Bot dispatched!' : 'Failed to send bot'),
+                });
+                loadMeetingData();
+              }}
+              disabled={dispatchingBotId === meeting.id}
+              className="dash-btn-primary"
+              style={{ padding: '8px 14px', fontSize: '0.825rem' }}
+            >
+              <Send size={14} />
+              <span>
+                {dispatchingBotId === meeting.id
+                  ? 'Joining...'
+                  : meeting.status === 'bot_dispatched' || meeting.status === 'in_progress'
+                    ? 'Resend bot'
+                    : 'Send bot now'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handlePostSlack}
@@ -516,11 +555,22 @@ export default function MeetingDetailPage() {
             color: statusMsg.type === 'success' ? '#34D399' : '#F87171',
             display: 'flex',
             alignItems: 'center',
-            gap: '8px',
+            justifyContent: 'space-between',
+            gap: '12px',
           }}
         >
-          {statusMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
-          <span>{statusMsg.text}</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {statusMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+            <span>{statusMsg.text}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMsg(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+            aria-label="Dismiss notification"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 

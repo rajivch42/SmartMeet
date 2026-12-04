@@ -15,6 +15,7 @@ import {
   Bot,
   FileText,
   ArrowRight,
+  X,
 } from 'lucide-react';
 import AdHocMeetingModal from './AdHocMeetingModal';
 import Link from 'next/link';
@@ -34,6 +35,7 @@ export default function UpcomingMeetingsList({
     syncingCalendar: syncing,
     dispatchingBotId: dispatchingId,
     statusMessage,
+    setStatusMessage,
     syncCalendar,
     dispatchBot,
     syncBotTranscript,
@@ -179,10 +181,21 @@ export default function UpcomingMeetingsList({
             fontSize: '0.8rem',
             display: 'flex',
             alignItems: 'center',
+            justifyContent: 'space-between',
             gap: 'var(--space-2)',
           }}
         >
-          <CheckCircle2 size={15} /> {statusMessage}
+          <span style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+            <CheckCircle2 size={15} /> {statusMessage}
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+            aria-label="Dismiss status message"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 

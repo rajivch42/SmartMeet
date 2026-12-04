@@ -6,6 +6,8 @@ import {
   getActionItemsByMeetingId,
 } from '@/lib/services/meeting-store';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(
   request: NextRequest,
   { params }: { params: { id: string } }

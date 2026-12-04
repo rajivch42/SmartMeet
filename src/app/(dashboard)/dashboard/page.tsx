@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { Link2, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Link2, RefreshCw, CheckCircle2, AlertCircle, X } from 'lucide-react';
 import { useDashboard } from '@/lib/context/DashboardContext';
 import { useUndoDeleteMeeting } from '@/lib/hooks/useUndoDeleteMeeting';
 import HeroMeetingCard from '@/components/dashboard/HeroMeetingCard';
@@ -13,6 +13,7 @@ import { Meeting } from '@/types/database';
 export default function DashboardPage() {
   const {
     meetings,
+    fetchMeetings,
     taskCount,
     syncedCount,
     timeSaved,
@@ -23,9 +24,15 @@ export default function DashboardPage() {
     lastUpdatedText,
     dispatchBot,
     dispatchingBotId,
+    statusMessage,
+    setStatusMessage,
     addMeeting,
     syncBotTranscript,
   } = useDashboard();
+
+  useEffect(() => {
+    fetchMeetings(true);
+  }, [fetchMeetings]);
 
   const { undoToast, handleDeleteMeeting, handleUndo } = useUndoDeleteMeeting();
 
@@ -93,6 +100,14 @@ export default function DashboardPage() {
               >
                 Retry
               </button>
+              <button
+                type="button"
+                onClick={() => setRefreshError(null)}
+                style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+                aria-label="Dismiss error"
+              >
+                <X size={13} />
+              </button>
             </div>
           )}
         </div>
@@ -119,6 +134,51 @@ export default function DashboardPage() {
           </button>
         </div>
       </div>
+
+      {/* Bot Dispatch / Sync Feedback Banner */}
+      {statusMessage && (
+        <div
+          style={{
+            marginBottom: '16px',
+            padding: '12px 16px',
+            borderRadius: '10px',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            background:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? 'rgba(239, 68, 68, 0.12)'
+                : 'rgba(16, 185, 129, 0.12)',
+            border:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? '1px solid rgba(239, 68, 68, 0.3)'
+                : '1px solid rgba(16, 185, 129, 0.3)',
+            color:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? '#FCA5A5'
+                : '#6EE7B7',
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error') ? (
+              <AlertCircle size={16} />
+            ) : (
+              <CheckCircle2 size={16} />
+            )}
+            <span>{statusMessage}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px' }}
+            aria-label="Dismiss status message"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Main Grid: Hero Meeting Card (65%) + Metrics Stack (35%) */}
       <div className="dash-main-grid-row">
@@ -156,7 +216,12 @@ export default function DashboardPage() {
       <AdHocMeetingModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        onMeetingCreated={(newM) => addMeeting(newM)}
+        onMeetingCreated={(newM, dispatchNow) => {
+          addMeeting(newM);
+          if (dispatchNow) {
+            dispatchBot(newM.id);
+          }
+        }}
       />
     </div>
   );

@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import {
   getMeetingById,
+  upsertMeetings,
   getTranscriptByMeetingId,
   saveTranscript,
   saveSummary,
@@ -23,12 +24,29 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { meeting_id, raw_text, speakers, duration_seconds } = summarizeRequestSchema.parse(body);
 
-    const meeting = await getMeetingById(meeting_id);
+    let meeting = await getMeetingById(meeting_id);
+    if (!meeting) {
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(meeting_id);
+      const now = new Date();
+      const [created] = await upsertMeetings([
+        {
+          ...(isUuid ? { id: meeting_id } : { external_calendar_id: meeting_id }),
+          title: `In-App Room (${meeting_id.slice(0, 8)})`,
+          meeting_url: `/meet/${meeting_id}`,
+          start_time: new Date(now.getTime() - (duration_seconds || 60) * 1000).toISOString(),
+          end_time: now.toISOString(),
+          attendees: (speakers || []).map((name) => ({ name, email: '' })),
+          status: 'in_progress',
+        },
+      ]);
+      meeting = created || null;
+    }
+
     if (!meeting) {
       return NextResponse.json(
         {
           success: false,
-          error: { code: 'MEETING_NOT_FOUND', message: `Meeting ${meeting_id} not found.` },
+          error: { code: 'MEETING_NOT_FOUND', message: `Meeting ${meeting_id} could not be resolved.` },
         },
         { status: 404 }
       );
@@ -98,6 +116,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data: {
+        meeting_id: meeting.id,
         summary: savedSummary,
         action_items: savedActionItems,
       },

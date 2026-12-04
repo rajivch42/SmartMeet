@@ -65,7 +65,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const fetchMeetings = useCallback(async (silent = false) => {
     if (!silent) setMeetingsLoading(true);
     try {
-      const res = await fetch('/api/meetings');
+      const res = await fetch('/api/meetings', { cache: 'no-store' });
       const json = await res.json();
       if (json.success && Array.isArray(json.data)) {
         setMeetings(json.data);
@@ -81,7 +81,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const fetchTasks = useCallback(async (silent = false) => {
     if (!silent) setTasksLoading(true);
     try {
-      const res = await fetch('/api/action-items');
+      const res = await fetch('/api/action-items', { cache: 'no-store' });
       const json = await res.json();
       if (json.success && Array.isArray(json.data)) {
         setTasks(json.data);

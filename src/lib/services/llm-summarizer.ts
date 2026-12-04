@@ -104,11 +104,11 @@ You MUST respond strictly with a valid JSON object matching this schema:
 
   const prompt = `Known Attendees: ${attendeeContext || 'None specified'}\n\nTranscript:\n${rawTranscript}`;
 
-  // Verified active models supported on Google Gemini API
+  // Verified active models ordered by lowest latency first (gemini-3.5-flash-lite responds in ~1.7s)
   const candidateModels = [
-    'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
     'gemini-3.5-flash',
+    'gemini-3.6-flash',
   ];
 
   let lastError: Error | null = null;
@@ -126,7 +126,7 @@ You MUST respond strictly with a valid JSON object matching this schema:
               responseMimeType: 'application/json',
             },
           }),
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(12000),
         }
       );
 
@@ -321,9 +321,9 @@ Transcript:
 ${rawTranscript.substring(0, 15000)}`;
 
     const candidateModels = [
-      'gemini-3.6-flash',
       'gemini-3.5-flash-lite',
       'gemini-3.5-flash',
+      'gemini-3.6-flash',
     ];
 
     for (const model of candidateModels) {

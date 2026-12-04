@@ -4,6 +4,8 @@ import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { z } from 'zod';
 
+export const dynamic = 'force-dynamic';
+
 const createMeetingSchema = z.object({
   title: z.string().min(1, 'Meeting title is required'),
   meeting_url: z.string().url('Must be a valid URL (e.g. Google Meet)'),

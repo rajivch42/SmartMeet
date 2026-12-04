@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   RefreshCw,
+  X,
 } from 'lucide-react';
 
 export default function SettingsPage() {
@@ -225,10 +226,24 @@ export default function SettingsPage() {
             borderRadius: 'var(--radius-sm)',
             fontSize: '0.85rem',
             lineHeight: 1.4,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
           }}
         >
-          {statusMessage.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-          <span>{statusMessage.text}</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {statusMessage.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+            <span>{statusMessage.text}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+            aria-label="Dismiss notification"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 

@@ -58,9 +58,11 @@ export async function dispatchRecallBot({
     const payload: Record<string, unknown> = {
       meeting_url: meetingUrl,
       bot_name: botName,
-      transcription_options: {
-        provider: {
-          meeting_captions: {},
+      recording_config: {
+        transcript: {
+          provider: {
+            meeting_captions: {},
+          },
         },
       },
     };
@@ -87,7 +89,16 @@ export async function dispatchRecallBot({
     if (!response.ok) {
       const errText = await response.text();
       console.error(`[RECALL_BOT] API returned error ${response.status}:`, errText);
-      throw new Error(`Recall.ai API error (${response.status}): ${errText}`);
+      let readableError = errText;
+      try {
+        const parsedErr = JSON.parse(errText);
+        readableError =
+          parsedErr?.detail ||
+          parsedErr?.meeting_url?.[0] ||
+          parsedErr?.message ||
+          errText;
+      } catch {}
+      throw new Error(`Recall.ai (${response.status}): ${readableError}`);
     }
 
     const data = await response.json();

@@ -6,6 +6,7 @@ import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import { Meeting } from '@/types/database';
 import { createClient } from '@/lib/supabase/client';
+import { useLiveTranscription } from '@/lib/hooks/useLiveTranscription';
 import {
   Mic,
   MicOff,
@@ -26,6 +27,10 @@ import {
   Check,
   Share2,
   Volume2,
+  RefreshCw,
+  Captions,
+  Send,
+  X,
 } from 'lucide-react';
 import '../meet.css';
 
@@ -41,6 +46,44 @@ interface TranscriptLine {
   text: string;
   timestamp: string;
   isSelf: boolean;
+}
+
+interface ChatMessage {
+  id: string;
+  sender: string;
+  text: string;
+  timestamp: string;
+  isSelf: boolean;
+}
+
+/**
+ * Merges consecutive segments from the same speaker into a single continuous chat bubble.
+ * Starts a new chat bubble only when a different speaker speaks or the list is empty.
+ */
+function mergeSpeakerTurn(prev: TranscriptLine[], incoming: TranscriptLine): TranscriptLine[] {
+  const cleanIncoming = incoming.text.replace(/\s+/g, ' ').trim();
+  if (!cleanIncoming) return prev;
+
+  if (prev.length > 0) {
+    const last = prev[prev.length - 1];
+    if (last.speaker.trim().toLowerCase() === incoming.speaker.trim().toLowerCase()) {
+      const updated = [...prev];
+      const existing = last.text.trim();
+      // Avoid appending an exact repeat at the tail
+      const combined = existing.toLowerCase().endsWith(cleanIncoming.toLowerCase())
+        ? existing
+        : `${existing}${/[.!?]$/.test(existing) ? ' ' : '. '}${cleanIncoming}`;
+
+      updated[prev.length - 1] = {
+        ...last,
+        text: combined,
+        timestamp: incoming.timestamp,
+      };
+      return updated;
+    }
+  }
+
+  return [...prev, { ...incoming, text: cleanIncoming }];
 }
 
 interface RemotePeer {
@@ -71,6 +114,9 @@ export default function MeetingStudioPage() {
   const [isVideoOn, setIsVideoOn] = useState(true);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
 
   // Studio Mode: 'native' (instant camera, 0 lobby) or 'jitsi'
   const [callMode, setCallMode] = useState<'native' | 'jitsi'>('native');
@@ -78,10 +124,14 @@ export default function MeetingStudioPage() {
   // Copy Link State
   const [copied, setCopied] = useState(false);
 
-  // Transcripts & Real-Time Intelligence State
+  // Transcripts, Meeting Chat & Captions Visibility State
   const [transcripts, setTranscripts] = useState<TranscriptLine[]>([]);
   const [interimText, setInterimText] = useState<string>('');
   const [peerInterims, setPeerInterims] = useState<Record<string, { name: string; text: string }>>({});
+  const [showCaptions, setShowCaptions] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<'chat' | 'captions'>('chat');
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isSummarizing, setIsSummarizing] = useState(false);
@@ -97,13 +147,14 @@ export default function MeetingStudioPage() {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
-  const recognitionRef = useRef<any>(null);
-  const silenceTimerRef = useRef<any>(null);
-  const lastCommittedTextRef = useRef<string>('');
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const audioAnimFrameRef = useRef<number | null>(null);
+  const seenCaptionIdsRef = useRef<Set<string>>(new Set());
   const transcriptsRef = useRef<TranscriptLine[]>([]);
   transcriptsRef.current = transcripts;
+  const interimTextRef = useRef<string>('');
+  interimTextRef.current = interimText;
 
   const [userName, setUserName] = useState<string>('Rajiv R. Chaurasiya');
 
@@ -177,59 +228,151 @@ export default function MeetingStudioPage() {
     }
   }, []);
 
-  // Auto-scroll transcript feed smoothly on incoming speech
+  // Auto-scroll transcript / chat feed smoothly
   useEffect(() => {
     if (feedEndRef.current) {
       feedEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [transcripts, interimText, peerInterims]);
+  }, [transcripts, interimText, peerInterims, chatMessages, sidebarTab]);
 
-  // 4. Initialize Local Camera & Microphone for Native Mode
+  // Shared helper: binds AudioContext frequency visualizer to any active MediaStream
+  const attachAudioVisualizer = useCallback((stream: MediaStream) => {
+    if (audioAnimFrameRef.current) {
+      cancelAnimationFrame(audioAnimFrameRef.current);
+      audioAnimFrameRef.current = null;
+    }
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      audioContextRef.current.close().catch(() => {});
+    }
+
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx || stream.getAudioTracks().length === 0) return;
+
+      const ctx = new AudioCtx();
+      audioContextRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      source.connect(analyser);
+
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      const updateAudioLevel = () => {
+        analyser.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          sum += dataArray[i];
+        }
+        const avg = sum / dataArray.length;
+        setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        audioAnimFrameRef.current = requestAnimationFrame(updateAudioLevel);
+      };
+      updateAudioLevel();
+    } catch (e) {
+      console.warn('Audio analyser init warning:', e);
+    }
+  }, []);
+
+  const refreshAudioDevices = useCallback(async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === 'audioinput');
+      setAudioDevices(mics);
+    } catch {}
+  }, []);
+
+  // 4. Initialize Single Unified Camera & Microphone Stream for Native Mode
   const startCamera = useCallback(async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
-        audio: true,
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
 
       localStreamRef.current = stream;
+      setLocalStream(stream);
+
+      const activeMicId = stream.getAudioTracks()[0]?.getSettings()?.deviceId;
+      if (activeMicId) {
+        setSelectedMicId(activeMicId);
+      }
+      await refreshAudioDevices();
+
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
       }
 
-      // Audio frequency visualizer
-      try {
-        const AudioContext = window.AudioContext || (window as any).webkitAudioContext;
-        if (AudioContext) {
-          const ctx = new AudioContext();
-          audioContextRef.current = ctx;
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 64;
-          source.connect(analyser);
-
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-          const updateAudioLevel = () => {
-            if (!analyser) return;
-            analyser.getByteFrequencyData(dataArray);
-            let sum = 0;
-            for (let i = 0; i < dataArray.length; i++) {
-              sum += dataArray[i];
-            }
-            const avg = sum / dataArray.length;
-            setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
-            requestAnimationFrame(updateAudioLevel);
-          };
-          updateAudioLevel();
-        }
-      } catch (e) {
-        console.warn('Audio analyser init warning:', e);
-      }
+      attachAudioVisualizer(stream);
     } catch (err: any) {
       console.warn('Camera/mic access error:', err);
       setErrorMsg('Camera or Microphone blocked. Please allow permissions in browser.');
     }
-  }, []);
+  }, [attachAudioVisualizer, refreshAudioDevices]);
+
+  // Switch microphone live without dropping WebRTC call or video stream
+  const handleSwitchMic = useCallback(
+    async (deviceId: string) => {
+      if (!deviceId) return;
+      try {
+        const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId: { exact: deviceId },
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+
+        const newAudioTrack = audioOnlyStream.getAudioTracks()[0];
+        if (!newAudioTrack) return;
+        newAudioTrack.enabled = isMicOn;
+
+        const existingStream = localStreamRef.current;
+        const videoTracks = existingStream ? existingStream.getVideoTracks() : [];
+
+        if (existingStream) {
+          existingStream.getAudioTracks().forEach((t) => t.stop());
+        }
+
+        const updatedStream = new MediaStream([...videoTracks, newAudioTrack]);
+        localStreamRef.current = updatedStream;
+        setLocalStream(updatedStream);
+        setSelectedMicId(deviceId);
+
+        if (localVideoRef.current && !isScreenSharing) {
+          localVideoRef.current.srcObject = updatedStream;
+        }
+
+        // Replace audio track seamlessly on all active WebRTC peer connections
+        Object.values(peerConnectionsRef.current).forEach((pc) => {
+          const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+          if (audioSender) {
+            audioSender.replaceTrack(newAudioTrack).catch(() => {});
+          }
+        });
+
+        attachAudioVisualizer(updatedStream);
+      } catch (err) {
+        console.warn('Could not switch microphone:', err);
+        setErrorMsg('Could not switch to selected microphone.');
+      }
+    },
+    [attachAudioVisualizer, isMicOn, isScreenSharing]
+  );
+
+  // Listen for USB / Bluetooth headset plug/unplug events
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
+    navigator.mediaDevices.addEventListener('devicechange', refreshAudioDevices);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', refreshAudioDevices);
+    };
+  }, [refreshAudioDevices]);
 
   // 5. Supabase Realtime Multi-Peer WebRTC Mesh Signaling (5-6 peers)
   useEffect(() => {
@@ -351,11 +494,21 @@ export default function MeetingStudioPage() {
         }
       })
       .on('broadcast', { event: 'peer_caption' }, ({ payload }) => {
-        // Synchronize remote speech transcript lines
+        // Synchronize remote speech transcript lines (merged per continuous speaker turn)
         if (payload && payload.line) {
-          setTranscripts((prev) => {
-            if (prev.some((l) => l.id === payload.line.id)) return prev;
-            return [...prev, { ...payload.line, isSelf: false }];
+          const lineId = payload.line.id as string;
+          if (seenCaptionIdsRef.current.has(lineId)) return;
+          seenCaptionIdsRef.current.add(lineId);
+          setTranscripts((prev) => mergeSpeakerTurn(prev, { ...payload.line, isSelf: false }));
+        }
+      })
+      .on('broadcast', { event: 'peer_chat' }, ({ payload }) => {
+        // Receive real-time typed meeting chat message from peers
+        if (payload && payload.message) {
+          const msg = payload.message as ChatMessage;
+          setChatMessages((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            return [...prev, { ...msg, isSelf: false }];
           });
         }
       })
@@ -420,10 +573,13 @@ export default function MeetingStudioPage() {
       startCamera();
     }
     return () => {
+      if (audioAnimFrameRef.current) {
+        cancelAnimationFrame(audioAnimFrameRef.current);
+      }
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
       }
-      if (audioContextRef.current) {
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
         audioContextRef.current.close().catch(() => {});
       }
     };
@@ -481,38 +637,26 @@ export default function MeetingStudioPage() {
     }
   };
 
-  // 6. Built-in Ultra-Fast Browser Speech Recognition (<200ms Live Typing + 1.2s Silence Auto-Finalize)
-  useEffect(() => {
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) return;
-
-    let isMounted = true;
-    const recognition = new SpeechRecognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = 'en-US';
-
-    const commitLine = (textToCommit: string) => {
-      const clean = textToCommit.trim();
-      if (!clean || clean.length < 2) return;
-      if (lastCommittedTextRef.current === clean) return;
-      lastCommittedTextRef.current = clean;
-
-      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  // 6. Unified Single-Mic Live Transcription (Gemini Live Primary + Fixed Browser STT Fallback)
+  const handleFinalTranscriptLine = useCallback(
+    ({ speaker, text }: { speaker: string; text: string }) => {
+      const timeStr = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
       const newLine: TranscriptLine = {
         id: `${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        speaker: userName,
-        text: clean,
+        speaker,
+        text,
         timestamp: timeStr,
         isSelf: true,
       };
 
-      setTranscripts((prev) => [...prev, newLine]);
+      seenCaptionIdsRef.current.add(newLine.id);
+      setTranscripts((prev) => mergeSpeakerTurn(prev, newLine));
       setInterimText('');
 
-      // Broadcast finalized line & reset peer interim
       if (channelRef.current) {
         channelRef.current.send({
           type: 'broadcast',
@@ -522,94 +666,35 @@ export default function MeetingStudioPage() {
         channelRef.current.send({
           type: 'broadcast',
           event: 'peer_interim',
-          payload: { peerId: myPeerId, name: userName, text: '' },
+          payload: { peerId: myPeerId, name: speaker, text: '' },
         });
       }
-    };
+    },
+    [myPeerId]
+  );
 
-    let latestInterim = '';
-
-    recognition.onresult = (event: any) => {
-      let interim = '';
-      let hasFinal = false;
-      let finalChunk = '';
-
-      for (let i = event.resultIndex; i < event.results.length; ++i) {
-        const transcript = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
-          hasFinal = true;
-          finalChunk += transcript;
-        } else {
-          interim += transcript;
-        }
+  const handleInterimTranscriptText = useCallback(
+    (text: string) => {
+      setInterimText(text);
+      if (channelRef.current) {
+        channelRef.current.send({
+          type: 'broadcast',
+          event: 'peer_interim',
+          payload: { peerId: myPeerId, name: userName, text },
+        });
       }
+    },
+    [myPeerId, userName]
+  );
 
-      if (hasFinal && finalChunk.trim().length > 0) {
-        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-        commitLine(finalChunk);
-        latestInterim = '';
-      } else if (interim.trim().length > 0) {
-        latestInterim = interim.trim();
-        setInterimText(latestInterim);
-
-        // Immediate sub-second live typing broadcast to remote peers
-        if (channelRef.current) {
-          channelRef.current.send({
-            type: 'broadcast',
-            event: 'peer_interim',
-            payload: { peerId: myPeerId, name: userName, text: latestInterim },
-          });
-        }
-
-        // Fast Silence Debouncer: commit after 1.2s pause instead of waiting 10-15s for Chrome!
-        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = setTimeout(() => {
-          if (latestInterim && isMounted) {
-            commitLine(latestInterim);
-            latestInterim = '';
-            // Reset recognition so Chrome doesn't hold stale accumulated buffers
-            try {
-              recognition.stop();
-            } catch {}
-          }
-        }, 1200);
-      }
-    };
-
-    recognition.onerror = (e: any) => {
-      if (e.error !== 'no-speech') {
-        console.warn('SpeechRecognition event:', e.error);
-      }
-    };
-
-    recognition.onend = () => {
-      if (isMounted) {
-        if (latestInterim && latestInterim.length > 2) {
-          commitLine(latestInterim);
-          latestInterim = '';
-        }
-        try {
-          recognition.start();
-        } catch {}
-      }
-    };
-
-    try {
-      recognition.start();
-      recognitionRef.current = recognition;
-    } catch {}
-
-    return () => {
-      isMounted = false;
-      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-      if (recognitionRef.current) {
-        recognitionRef.current.onend = null;
-        try {
-          recognitionRef.current.stop();
-        } catch {}
-      }
-    };
-  }, [userName, myPeerId]);
+  const { sttMode, sttLabel, sttError, restartSTT } = useLiveTranscription({
+    stream: localStream,
+    isMicOn,
+    speakerName: userName,
+    enabled: callMode === 'native',
+    onFinalLine: handleFinalTranscriptLine,
+    onInterimText: handleInterimTranscriptText,
+  });
 
   // 7. Complete Meeting & Run Gemini + Slack + Jira Pipeline
   const handleEndAndSummarize = async () => {
@@ -618,11 +703,23 @@ export default function MeetingStudioPage() {
     setErrorMsg(null);
 
     const list = transcriptsRef.current;
+    const pendingInterim = interimTextRef.current.trim();
+    const combinedList =
+      pendingInterim.length > 1
+        ? mergeSpeakerTurn(list, {
+            id: `final-${Date.now()}`,
+            speaker: userName,
+            text: pendingInterim,
+            timestamp: formatElapsed(elapsedSeconds),
+            isSelf: true,
+          })
+        : list;
+
     let rawText = '';
     const speakers = new Set<string>();
 
-    if (list.length > 0) {
-      list.forEach((l) => {
+    if (combinedList.length > 0) {
+      combinedList.forEach((l) => {
         speakers.add(l.speaker);
         rawText += `${l.speaker}: ${l.text}\n`;
       });
@@ -648,11 +745,54 @@ export default function MeetingStudioPage() {
         throw new Error(data.error?.message || 'Summarization failed');
       }
 
-      router.push(`/meetings/${meeting?.id || meetingId}`);
+      // Stop local camera/mic hardware cleanly before leaving studio
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      const targetMeetingId = data.data?.meeting_id || meeting?.id || meetingId;
+      router.push(`/meetings/${targetMeetingId}?summarized=1`);
     } catch (err: any) {
       console.error('End & summarize error:', err);
       setErrorMsg(err.message || 'Failed to complete summary');
       setIsSummarizing(false);
+    }
+  };
+
+  const handleToggleCaptions = () => {
+    setShowCaptions((prev) => {
+      const next = !prev;
+      if (next) {
+        setIsSidebarOpen(true);
+        setSidebarTab('captions');
+      } else {
+        setSidebarTab('chat');
+      }
+      return next;
+    });
+  };
+
+  const handleSendChat = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+
+    const msg: ChatMessage = {
+      id: `chat-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      sender: userName,
+      text,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      isSelf: true,
+    };
+
+    setChatMessages((prev) => [...prev, msg]);
+    setChatInput('');
+
+    if (channelRef.current) {
+      channelRef.current.send({
+        type: 'broadcast',
+        event: 'peer_chat',
+        payload: { message: msg },
+      });
     }
   };
 
@@ -684,9 +824,17 @@ export default function MeetingStudioPage() {
 
         <div className="meet-header-right">
           {errorMsg && (
-            <span style={{ color: '#F87171', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <span style={{ color: '#F87171', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
               <AlertCircle size={14} />
-              {errorMsg}
+              <span>{errorMsg}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMsg(null)}
+                style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+                aria-label="Dismiss error"
+              >
+                <X size={13} />
+              </button>
             </span>
           )}
 
@@ -710,17 +858,6 @@ export default function MeetingStudioPage() {
             <ShieldCheck size={13} color="#34D399" />
             <span>Zero Bot Needed</span>
           </div>
-
-          {/* Mode Switcher */}
-          <button
-            type="button"
-            onClick={() => setCallMode(callMode === 'native' ? 'jitsi' : 'native')}
-            className={`meet-mode-btn ${callMode === 'jitsi' ? 'active' : ''}`}
-            title="Switch between Native Video Grid and Jitsi Room"
-          >
-            <Layers size={13} />
-            <span>{callMode === 'native' ? 'Switch to Jitsi' : 'Switch to Native'}</span>
-          </button>
 
           {/* End & Summarize CTA */}
           <button
@@ -783,18 +920,6 @@ export default function MeetingStudioPage() {
                     <span>{userName} (You)</span>
                     {isMicOn ? <Mic size={12} color="#10B981" /> : <MicOff size={12} color="#EF4444" />}
                   </div>
-
-                  {/* Live Subtitle Overlay */}
-                  {(interimText || (transcripts.length > 0 && transcripts[transcripts.length - 1])) && (
-                    <div className="meet-subtitle-overlay">
-                      <span className="meet-subtitle-speaker">
-                        {interimText ? userName : transcripts[transcripts.length - 1]?.speaker}:
-                      </span>
-                      <span>
-                        {interimText || transcripts[transcripts.length - 1]?.text}
-                      </span>
-                    </div>
-                  )}
                 </div>
 
                 {/* Remote Peer Tiles (Attendees 2 through 6) */}
@@ -826,18 +951,6 @@ export default function MeetingStudioPage() {
                       <span>{peer.name}</span>
                       <Mic size={12} color="#10B981" />
                     </div>
-
-                    {/* Live Subtitle Overlay for Remote Peer */}
-                    {(peerInterims[peer.peerId]?.text || (transcripts.length > 0 && transcripts.filter((t) => t.speaker === peer.name).pop())) && (
-                      <div className="meet-subtitle-overlay">
-                        <span className="meet-subtitle-speaker">
-                          {peer.name}:
-                        </span>
-                        <span>
-                          {peerInterims[peer.peerId]?.text || transcripts.filter((t) => t.speaker === peer.name).pop()?.text}
-                        </span>
-                      </div>
-                    )}
                   </div>
                 ))}
               </div>
@@ -866,6 +979,36 @@ export default function MeetingStudioPage() {
               </div>
             )}
 
+            {/* Clean Bottom Caption Bar — ONLY shown when Captions (CC) is clicked ON */}
+            {callMode === 'native' && showCaptions && (() => {
+              const activePeerInterim = Object.values(peerInterims)[0];
+              const lastTurn = transcripts[transcripts.length - 1];
+              const speakerLabel = interimText
+                ? userName
+                : activePeerInterim
+                  ? activePeerInterim.name
+                  : lastTurn?.speaker;
+              const captionText = interimText
+                ? interimText
+                : activePeerInterim
+                  ? activePeerInterim.text
+                  : lastTurn?.text;
+
+              return (
+                <div className="meet-caption-dock">
+                  <Captions size={15} color="#818CF8" style={{ flexShrink: 0, alignSelf: 'center' }} />
+                  {captionText ? (
+                    <>
+                      <span className="meet-subtitle-speaker">{speakerLabel}:</span>
+                      <span>{captionText}</span>
+                    </>
+                  ) : (
+                    <span style={{ color: '#94A3B8' }}>Listening for speech...</span>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Solo Invite Pill (Shows if alone in the room) */}
             {callMode === 'native' && totalPeers === 1 && (
               <div
@@ -883,143 +1026,313 @@ export default function MeetingStudioPage() {
             )}
           </div>
 
-          {/* Controls Bar */}
-          <div className="meet-controls-bar">
-            <button
-              type="button"
-              onClick={toggleMic}
-              className={`meet-control-btn ${!isMicOn ? 'off' : ''}`}
-              title={isMicOn ? 'Mute Microphone' : 'Unmute Microphone'}
-            >
-              {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
-            </button>
+          {/* Controls Bar (Native Mode only — Jitsi provides its own built-in toolbar) */}
+          {callMode === 'native' && (
+            <div className="meet-controls-bar">
+              <button
+                type="button"
+                onClick={toggleMic}
+                className={`meet-control-btn ${!isMicOn ? 'off' : ''}`}
+                title={isMicOn ? 'Mute Microphone' : 'Unmute Microphone'}
+              >
+                {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
+              </button>
 
-            <button
-              type="button"
-              onClick={toggleVideo}
-              className={`meet-control-btn ${!isVideoOn ? 'off' : ''}`}
-              title={isVideoOn ? 'Turn Camera Off' : 'Turn Camera On'}
-            >
-              {isVideoOn ? <Video size={18} /> : <VideoOff size={18} />}
-            </button>
+              <button
+                type="button"
+                onClick={toggleVideo}
+                className={`meet-control-btn ${!isVideoOn ? 'off' : ''}`}
+                title={isVideoOn ? 'Turn Camera Off' : 'Turn Camera On'}
+              >
+                {isVideoOn ? <Video size={18} /> : <VideoOff size={18} />}
+              </button>
 
-            <button
-              type="button"
-              onClick={toggleScreenShare}
-              className={`meet-control-btn ${isScreenSharing ? 'off' : ''}`}
-              title={isScreenSharing ? 'Stop Screen Share' : 'Share Screen'}
-            >
-              <MonitorUp size={18} />
-            </button>
+              <button
+                type="button"
+                onClick={toggleScreenShare}
+                className={`meet-control-btn ${isScreenSharing ? 'off' : ''}`}
+                title={isScreenSharing ? 'Stop Screen Share' : 'Share Screen'}
+              >
+                <MonitorUp size={18} />
+              </button>
 
-            <button
-              type="button"
-              onClick={handleCopyLink}
-              className="meet-control-btn"
-              title="Copy Room Link to Invite"
-            >
-              {copied ? <Check size={18} color="#10B981" /> : <Copy size={18} />}
-            </button>
+              <button
+                type="button"
+                onClick={handleToggleCaptions}
+                className={`meet-control-btn ${showCaptions ? 'cc-active' : ''}`}
+                title={showCaptions ? 'Hide Live Captions' : 'Show Live Captions (CC)'}
+              >
+                <Captions size={18} />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-              className={`meet-control-btn ${!isSidebarOpen ? 'off' : ''}`}
-              title="Toggle Intelligence Sidebar"
-            >
-              <MessageSquare size={18} />
-            </button>
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                className="meet-control-btn"
+                title="Copy Room Link to Invite"
+              >
+                {copied ? <Check size={18} color="#10B981" /> : <Copy size={18} />}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => router.push('/dashboard')}
-              className="meet-control-btn leave"
-              title="Leave Room"
-            >
-              <PhoneOff size={18} />
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+                className={`meet-control-btn ${!isSidebarOpen ? 'off' : ''}`}
+                title="Toggle Meeting Chat & Captions Sidebar"
+              >
+                <MessageSquare size={18} />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleEndAndSummarize}
+                disabled={isSummarizing}
+                className="meet-control-btn leave"
+                title="End Meeting & Save Summary"
+              >
+                <PhoneOff size={18} />
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Right Intelligence & Transcript Sidebar */}
-        {isSidebarOpen && (
+        {/* Right Meeting Chat & Optional Captions Sidebar (Native Mode only — Jitsi has its own built-in chat) */}
+        {callMode === 'native' && isSidebarOpen && (
           <aside className="meet-sidebar">
             <div className="meet-sidebar-header">
-              <div className="meet-sidebar-title">
-                <Sparkles size={14} color="#818CF8" />
-                <span>Live Captions & AI Feed</span>
+              <div className="meet-sidebar-tabs">
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('chat')}
+                  className={`meet-sidebar-tab-btn ${sidebarTab === 'chat' ? 'active' : ''}`}
+                >
+                  <MessageSquare size={13} />
+                  <span>Meeting Chat ({chatMessages.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarTab('captions');
+                    setShowCaptions(true);
+                  }}
+                  className={`meet-sidebar-tab-btn ${sidebarTab === 'captions' ? 'active' : ''}`}
+                >
+                  <Captions size={13} />
+                  <span>Captions</span>
+                </button>
               </div>
-              <span className="meet-lines-counter">
-                {transcripts.length} lines
+              <span className="meet-lines-counter" title="Background AI audio capture status">
+                {sttMode === 'muted' ? 'Muted' : 'AI Active'}
               </span>
             </div>
 
-            <div className="meet-transcripts-feed">
-              {transcripts.length === 0 && !interimText && Object.keys(peerInterims).length === 0 ? (
-                <div className="meet-empty-transcript">
-                  <div style={{ width: 42, height: 42, borderRadius: '50%', background: '#171B26', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <Radio size={20} color="#818CF8" />
-                  </div>
-                  <span style={{ fontSize: '13px', fontWeight: 600, color: '#E2E8F0' }}>
-                    Microphone is Active
+            {/* Audio Source & Live STT Engine Health Bar (shown when viewing Captions or reconnecting/error) */}
+            {callMode === 'native' && (sidebarTab === 'captions' || sttMode === 'error' || sttMode === 'reconnecting') && (
+              <div className="meet-stt-bar">
+                <div className="meet-stt-status-row">
+                  <span className={`meet-stt-badge ${sttMode}`} title={sttError || sttLabel}>
+                    <Volume2 size={12} />
+                    <span>{sttLabel}</span>
                   </span>
-                  <p style={{ fontSize: '12px', margin: 0, lineHeight: 1.5 }}>
-                    Speak naturally. Words are transcribed in real time and tagged with each person&apos;s name.
-                  </p>
+                  <button
+                    type="button"
+                    onClick={restartSTT}
+                    className="meet-stt-retry-btn"
+                    title="Reconnect live transcription engine"
+                  >
+                    <RefreshCw size={11} />
+                    <span>Reconnect</span>
+                  </button>
                 </div>
+
+                {audioDevices.length > 0 && (
+                  <div className="meet-mic-select-wrap" title="Select active microphone input">
+                    <Mic size={12} color={isMicOn ? '#10B981' : '#EF4444'} />
+                    <select
+                      value={selectedMicId}
+                      onChange={(e) => handleSwitchMic(e.target.value)}
+                      className="meet-mic-select"
+                      aria-label="Select Microphone Input"
+                    >
+                      {audioDevices.map((dev, idx) => (
+                        <option key={dev.deviceId || idx} value={dev.deviceId}>
+                          {dev.label || `Microphone ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {sttError && (
+                  <span style={{ fontSize: '11px', color: '#FBBF24' }}>{sttError}</span>
+                )}
+              </div>
+            )}
+
+            <div className="meet-transcripts-feed">
+              {sidebarTab === 'chat' ? (
+                chatMessages.length === 0 ? (
+                  <div className="meet-empty-transcript">
+                    <div style={{ width: 42, height: 42, borderRadius: '50%', background: '#171B26', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <MessageSquare size={20} color="#818CF8" />
+                    </div>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: '#E2E8F0' }}>
+                      In-Call Meeting Chat
+                    </span>
+                    <p style={{ fontSize: '12px', margin: 0, lineHeight: 1.5 }}>
+                      Messages sent here are visible to everyone in the room. Speech is recorded quietly in the background for AI Summary.
+                    </p>
+                  </div>
+                ) : (
+                  chatMessages.map((msg) => (
+                    <div key={msg.id} className={`meet-transcript-card ${msg.isSelf ? 'self' : ''}`}>
+                      <div className="meet-card-meta">
+                        <span className={`meet-card-speaker ${!msg.isSelf ? 'other' : ''}`}>
+                          {msg.sender}
+                        </span>
+                        <span className="meet-card-time">{msg.timestamp}</span>
+                      </div>
+                      <p className="meet-card-text">{msg.text}</p>
+                    </div>
+                  ))
+                )
               ) : (
                 <>
-                  {/* Finalized transcript lines */}
-                  {transcripts.map((t) => (
-                    <div key={t.id} className={`meet-transcript-card ${t.isSelf ? 'self' : ''}`}>
-                      <div className="meet-card-meta">
-                        <span className={`meet-card-speaker ${!t.isSelf ? 'other' : ''}`}>
-                          {t.speaker}
-                        </span>
-                        <span className="meet-card-time">{t.timestamp}</span>
+                  {transcripts.length === 0 && !interimText && Object.keys(peerInterims).length === 0 ? (
+                    <div className="meet-empty-transcript">
+                      <div style={{ width: 42, height: 42, borderRadius: '50%', background: '#171B26', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        <Captions size={20} color="#818CF8" />
                       </div>
-                      <p className="meet-card-text">{t.text}</p>
-                    </div>
-                  ))}
-
-                  {/* Real-Time Live Streaming Typing Feedback (<200ms) for Self */}
-                  {interimText && (
-                    <div className="meet-transcript-card self interim">
-                      <div className="meet-card-meta">
-                        <span className="meet-card-speaker">{userName}</span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span className="meet-card-live-dot" />
-                          <span className="meet-live-typing-badge">speaking live</span>
-                        </div>
-                      </div>
-                      <p className="meet-card-text">
-                        {interimText}
-                        <span className="meet-cursor-pulse">▌</span>
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: '#E2E8F0' }}>
+                        Live Captions Enabled
+                      </span>
+                      <p style={{ fontSize: '12px', margin: 0, lineHeight: 1.5 }}>
+                        Speak naturally. Live speech captions will appear here and along the bottom of your video screen.
                       </p>
                     </div>
+                  ) : (
+                    <>
+                      {(() => {
+                        const lastLine = transcripts[transcripts.length - 1];
+                        const selfMergedIntoLast =
+                          Boolean(interimText) &&
+                          Boolean(lastLine) &&
+                          lastLine.speaker.trim().toLowerCase() === userName.trim().toLowerCase();
+
+                        const unmergedPeerInterims = Object.entries(peerInterims).filter(([, data]) => {
+                          if (!lastLine) return true;
+                          return lastLine.speaker.trim().toLowerCase() !== data.name.trim().toLowerCase();
+                        });
+
+                        return (
+                          <>
+                            {transcripts.map((t, idx) => {
+                              const isLast = idx === transcripts.length - 1;
+                              const matchingPeerInterim = isLast
+                                ? Object.values(peerInterims).find(
+                                    (p) => p.name.trim().toLowerCase() === t.speaker.trim().toLowerCase()
+                                  )?.text
+                                : undefined;
+                              const activeInlineText = isLast
+                                ? selfMergedIntoLast
+                                  ? interimText
+                                  : matchingPeerInterim
+                                : undefined;
+
+                              return (
+                                <div
+                                  key={t.id}
+                                  className={`meet-transcript-card ${t.isSelf ? 'self' : ''} ${
+                                    activeInlineText ? 'interim' : ''
+                                  }`}
+                                >
+                                  <div className="meet-card-meta">
+                                    <span className={`meet-card-speaker ${!t.isSelf ? 'other' : ''}`}>
+                                      {t.speaker}
+                                    </span>
+                                    {activeInlineText ? (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                        <span className="meet-card-live-dot" />
+                                        <span className="meet-live-typing-badge">speaking live</span>
+                                      </div>
+                                    ) : (
+                                      <span className="meet-card-time">{t.timestamp}</span>
+                                    )}
+                                  </div>
+                                  <p className="meet-card-text">
+                                    {t.text}
+                                    {activeInlineText && (
+                                      <span className="meet-interim-inline">
+                                        {' '}
+                                        {activeInlineText}
+                                        <span className="meet-cursor-pulse">▌</span>
+                                      </span>
+                                    )}
+                                  </p>
+                                </div>
+                              );
+                            })}
+
+                            {interimText && !selfMergedIntoLast && (
+                              <div className="meet-transcript-card self interim">
+                                <div className="meet-card-meta">
+                                  <span className="meet-card-speaker">{userName}</span>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <span className="meet-card-live-dot" />
+                                    <span className="meet-live-typing-badge">speaking live</span>
+                                  </div>
+                                </div>
+                                <p className="meet-card-text">
+                                  {interimText}
+                                  <span className="meet-cursor-pulse">▌</span>
+                                </p>
+                              </div>
+                            )}
+
+                            {unmergedPeerInterims.map(([pId, data]) => (
+                              <div key={pId} className="meet-transcript-card interim">
+                                <div className="meet-card-meta">
+                                  <span className="meet-card-speaker other">{data.name}</span>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <span className="meet-card-live-dot" />
+                                    <span className="meet-live-typing-badge">speaking live</span>
+                                  </div>
+                                </div>
+                                <p className="meet-card-text">
+                                  {data.text}
+                                  <span className="meet-cursor-pulse">▌</span>
+                                </p>
+                              </div>
+                            ))}
+                          </>
+                        );
+                      })()}
+                    </>
                   )}
-
-                  {/* Real-Time Live Streaming Typing Feedback for Remote Peers */}
-                  {Object.entries(peerInterims).map(([pId, data]) => (
-                    <div key={pId} className="meet-transcript-card interim">
-                      <div className="meet-card-meta">
-                        <span className="meet-card-speaker other">{data.name}</span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span className="meet-card-live-dot" />
-                          <span className="meet-live-typing-badge">speaking live</span>
-                        </div>
-                      </div>
-                      <p className="meet-card-text">
-                        {data.text}
-                        <span className="meet-cursor-pulse">▌</span>
-                      </p>
-                    </div>
-                  ))}
                 </>
               )}
-              {/* Smooth auto-scroll anchor */}
               <div ref={feedEndRef} style={{ height: 1 }} />
             </div>
+
+            {sidebarTab === 'chat' && (
+              <form onSubmit={handleSendChat} className="meet-chat-composer">
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Send a message to everyone..."
+                  className="meet-chat-input"
+                />
+                <button
+                  type="submit"
+                  disabled={!chatInput.trim()}
+                  className="meet-chat-send-btn"
+                  title="Send message"
+                >
+                  <Send size={15} />
+                </button>
+              </form>
+            )}
 
             <div className="meet-sidebar-footer">
               <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -1038,6 +1351,21 @@ export default function MeetingStudioPage() {
           </aside>
         )}
       </div>
+
+      {/* Full-Studio Summarizing Loader Overlay */}
+      {isSummarizing && (
+        <div className="meet-summarizing-overlay" role="status" aria-live="polite">
+          <div className="meet-summarizing-card">
+            <div className="meet-summarizing-spinner" />
+            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: '#F8FAFC' }}>
+              Generating Meeting Intelligence...
+            </h2>
+            <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8', lineHeight: 1.5 }}>
+              Extracting decisions, action items, and broadcasting recap to Slack before opening your meeting summary.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

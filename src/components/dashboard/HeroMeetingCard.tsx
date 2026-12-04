@@ -168,19 +168,18 @@ export default function HeroMeetingCard({
         </div>
       </div>
 
-      {/* Action Toolbar - Send bot now, Open in Meet, View details only */}
+      {/* Action Toolbar - Always show Send Bot on upcoming/created/synced meetings */}
       <div className="dash-hero-action-bar">
-        {!isExpired && !isSkipped && !isInCall && (
-          <button
-            type="button"
-            onClick={() => onDispatch(meeting.id)}
-            disabled={isDispatching}
-            className="dash-btn-primary"
-          >
-            <Send size={15} />
-            <span>{isDispatching ? 'Joining...' : 'Send bot now'}</span>
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => onDispatch(meeting.id)}
+          disabled={isDispatching}
+          className="dash-btn-primary"
+          title="Send AutoSync AI bot into this meeting link"
+        >
+          <Send size={15} />
+          <span>{isDispatching ? 'Joining...' : isInCall ? 'Resend bot' : 'Send bot now'}</span>
+        </button>
 
         {isInCall && (
           <button
@@ -195,7 +194,7 @@ export default function HeroMeetingCard({
           </button>
         )}
 
-        {meeting.meeting_url && !isExpired && (
+        {meeting.meeting_url && (
           <a
             href={meeting.meeting_url}
             target="_blank"

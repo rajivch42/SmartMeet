@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import {
   Link2,
@@ -12,6 +12,8 @@ import {
   Video,
   X,
   Square,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { useDashboard } from '@/lib/context/DashboardContext';
 import { useUndoDeleteMeeting } from '@/lib/hooks/useUndoDeleteMeeting';
@@ -21,14 +23,21 @@ import { Meeting } from '@/types/database';
 export default function MeetingsPage() {
   const {
     meetings,
+    fetchMeetings,
     refreshWithCalendarSync,
     refreshing,
     lastUpdatedText,
     dispatchBot,
     dispatchingBotId,
+    statusMessage,
+    setStatusMessage,
     addMeeting,
     syncBotTranscript,
   } = useDashboard();
+
+  useEffect(() => {
+    fetchMeetings(true);
+  }, [fetchMeetings]);
 
   const { undoToast, handleDeleteMeeting, handleUndo } = useUndoDeleteMeeting();
 
@@ -112,6 +121,14 @@ export default function MeetingsPage() {
               >
                 Retry
               </button>
+              <button
+                type="button"
+                onClick={() => setRefreshError(null)}
+                style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+                aria-label="Dismiss error"
+              >
+                <X size={13} />
+              </button>
             </div>
           )}
         </div>
@@ -138,6 +155,51 @@ export default function MeetingsPage() {
           </button>
         </div>
       </div>
+
+      {/* Bot Dispatch / Sync Feedback Banner */}
+      {statusMessage && (
+        <div
+          style={{
+            marginBottom: '16px',
+            padding: '12px 16px',
+            borderRadius: '10px',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            background:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? 'rgba(239, 68, 68, 0.12)'
+                : 'rgba(16, 185, 129, 0.12)',
+            border:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? '1px solid rgba(239, 68, 68, 0.3)'
+                : '1px solid rgba(16, 185, 129, 0.3)',
+            color:
+              statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error')
+                ? '#FCA5A5'
+                : '#6EE7B7',
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {statusMessage.toLowerCase().includes('fail') || statusMessage.toLowerCase().includes('error') ? (
+              <AlertCircle size={16} />
+            ) : (
+              <CheckCircle2 size={16} />
+            )}
+            <span>{statusMessage}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px' }}
+            aria-label="Dismiss status message"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* 2. Filter Tab Bar */}
       <div className="meetings-tabs-bar">
@@ -266,19 +328,24 @@ export default function MeetingsPage() {
                         </div>
                       </div>
 
-                      {/* Action Toolbar - Send bot now, Open in Meet, View details */}
+                      {/* Action Toolbar - Always show Send Bot on upcoming/created/synced meetings */}
                       <div className="dash-hero-action-bar">
-                        {!isExpired && !isSkipped && !isInCallThis && (
-                          <button
-                            type="button"
-                            onClick={() => handleDispatch(m.id)}
-                            disabled={isDispatchingThis}
-                            className="dash-btn-primary"
-                          >
-                            <Send size={15} />
-                            <span>{isDispatchingThis ? 'Joining...' : 'Send bot now'}</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDispatch(m.id)}
+                          disabled={isDispatchingThis}
+                          className="dash-btn-primary"
+                          title="Send AutoSync AI bot into the meeting link"
+                        >
+                          <Send size={15} />
+                          <span>
+                            {isDispatchingThis
+                              ? 'Joining...'
+                              : isInCallThis
+                                ? 'Resend bot'
+                                : 'Send bot now'}
+                          </span>
+                        </button>
 
                         {isInCallThis && (
                           <button
@@ -293,7 +360,7 @@ export default function MeetingsPage() {
                           </button>
                         )}
 
-                        {m.meeting_url && !isExpired && (
+                        {m.meeting_url && (
                           <a
                             href={m.meeting_url}
                             target="_blank"
@@ -442,7 +509,12 @@ export default function MeetingsPage() {
       <AdHocMeetingModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        onMeetingCreated={(newM) => addMeeting(newM)}
+        onMeetingCreated={(newM, dispatchNow) => {
+          addMeeting(newM);
+          if (dispatchNow) {
+            dispatchBot(newM.id);
+          }
+        }}
       />
 
       {/* 5-Second Live Countdown Undo Toast */}

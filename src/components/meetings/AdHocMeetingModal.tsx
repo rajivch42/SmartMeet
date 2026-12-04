@@ -1,13 +1,13 @@
 'use client';
 
 import { useState } from 'react';
-import { X, Video, Calendar, Clock, PlusCircle } from 'lucide-react';
+import { X, Video, PlusCircle, Send } from 'lucide-react';
 import { Meeting } from '@/types/database';
 
 interface AdHocMeetingModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onMeetingCreated: (meeting: Meeting) => void;
+  onMeetingCreated: (meeting: Meeting, dispatchBotNow?: boolean) => void;
 }
 
 export default function AdHocMeetingModal({
@@ -19,13 +19,14 @@ export default function AdHocMeetingModal({
   const [meetingUrl, setMeetingUrl] = useState('');
   const [startTime, setStartTime] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [sendImmediately, setSendImmediately] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const createMeeting = async (dispatchNow: boolean) => {
     setError(null);
+    setSendImmediately(dispatchNow);
     setSubmitting(true);
 
     try {
@@ -49,7 +50,7 @@ export default function AdHocMeetingModal({
         throw new Error(json.error?.message || 'Failed to add meeting');
       }
 
-      onMeetingCreated(json.data);
+      onMeetingCreated(json.data, dispatchNow);
       onClose();
       setTitle('');
       setMeetingUrl('');
@@ -58,7 +59,13 @@ export default function AdHocMeetingModal({
       setError(err instanceof Error ? err.message : 'Failed to add meeting');
     } finally {
       setSubmitting(false);
+      setSendImmediately(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await createMeeting(false);
   };
 
   return (
@@ -169,13 +176,22 @@ export default function AdHocMeetingModal({
             />
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.5rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
             <button type="button" onClick={onClose} className="btn btn-secondary">
               Cancel
             </button>
-            <button type="submit" disabled={submitting} className="btn btn-primary">
+            <button type="submit" disabled={submitting} className="btn btn-secondary">
               <PlusCircle size={16} />
-              {submitting ? 'Adding Meeting...' : 'Add Meeting'}
+              {submitting && !sendImmediately ? 'Adding...' : 'Add Meeting'}
+            </button>
+            <button
+              type="button"
+              disabled={submitting || !title.trim() || !meetingUrl.trim()}
+              onClick={() => createMeeting(true)}
+              className="btn btn-primary"
+            >
+              <Send size={15} />
+              {submitting && sendImmediately ? 'Sending Bot...' : 'Add & Send Bot Now'}
             </button>
           </div>
         </form>

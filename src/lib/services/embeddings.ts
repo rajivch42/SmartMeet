@@ -142,9 +142,9 @@ export async function answerQuestionOverTranscript(
 
   if (isRealGemini) {
     const candidateModels = [
-      'gemini-3.6-flash',
       'gemini-3.5-flash-lite',
       'gemini-3.5-flash',
+      'gemini-3.6-flash',
     ];
 
     for (const model of candidateModels) {
