@@ -5,15 +5,22 @@ import { z } from 'zod';
 
 export const maxDuration = 60;
 
-const qaRequestSchema = z.object({
-  query: z.string().min(2, 'Query must be at least 2 characters long'),
-  meeting_id: z.string().optional(),
-});
+const qaRequestSchema = z
+  .object({
+    query: z.string().optional(),
+    question: z.string().optional(),
+    meeting_id: z.string().optional(),
+  })
+  .refine((data) => ((data.query ?? data.question ?? '').trim().length >= 2), {
+    message: 'Query must be at least 2 characters long',
+  });
 
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const { query, meeting_id } = qaRequestSchema.parse(body);
+    const parsed = qaRequestSchema.parse(body);
+    const query = (parsed.query ?? parsed.question ?? '').trim();
+    const { meeting_id } = parsed;
 
     let targetMeetingId = meeting_id;
     let transcriptText = '';

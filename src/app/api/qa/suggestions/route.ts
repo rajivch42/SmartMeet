@@ -2,6 +2,8 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getTranscriptByMeetingId } from '@/lib/services/meeting-store';
 import { generateSuggestedQuestions } from '@/lib/services/llm-summarizer';
 
+export const maxDuration = 60;
+
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);

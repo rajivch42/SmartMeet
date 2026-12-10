@@ -28,30 +28,76 @@ const globalChunkStore = globalThis as unknown as {
 const inMemoryChunks =
   globalChunkStore.__chunkCache || (globalChunkStore.__chunkCache = new Map());
 
+function formatSecondsLabel(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+function parseTimestampOffset(ts: string): number {
+  const parts = ts.split(':').map((n) => parseInt(n || '0', 10));
+  if (parts.length === 3) {
+    return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
+  }
+  return (parts[0] || 0) * 60 + (parts[1] || 0);
+}
+
 /**
  * Parses raw diarized transcripts into semantic dialogue chunks.
+ * Supports "[mm:ss] Speaker: text", "Speaker [mm:ss]: text", "Speaker: text", and plain lines.
  */
 export function chunkTranscript(meetingId: string, rawText: string): RetrievedChunk[] {
-  const lines = rawText.split('\n').filter((l) => l.trim().length > 0);
+  const lines = rawText.split('\n').map((l) => l.trim()).filter(Boolean);
   const chunks: RetrievedChunk[] = [];
 
-  for (const line of lines) {
-    const match = line.match(/^\[(.*?)\]\s*(.*?):\s*(.*)$/);
-    if (match) {
-      const [, timestamp, speaker, text] = match;
-      const parts = timestamp.split(':');
-      const startOffset = parseInt(parts[0] || '0', 10) * 60 + parseInt(parts[1] || '0', 10);
+  lines.forEach((line, idx) => {
+    const bracketFirst = line.match(/^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:\n]+?):\s*(.+)$/);
+    const bracketAfter = line.match(/^([^:\n\[]+?)\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]:\s*(.+)$/);
+    const speakerOnly = line.match(/^([^:\n]{1,50}):\s*(.+)$/);
 
+    if (bracketFirst) {
+      const [, timestamp, speaker, text] = bracketFirst;
       chunks.push({
         meetingId,
         speakerName: speaker.trim(),
         timestamp: timestamp.trim(),
+        startOffset: parseTimestampOffset(timestamp),
+        chunkText: text.trim(),
+        similarity: 1.0,
+      });
+    } else if (bracketAfter) {
+      const [, speaker, timestamp, text] = bracketAfter;
+      chunks.push({
+        meetingId,
+        speakerName: speaker.trim(),
+        timestamp: timestamp.trim(),
+        startOffset: parseTimestampOffset(timestamp),
+        chunkText: text.trim(),
+        similarity: 1.0,
+      });
+    } else if (speakerOnly) {
+      const [, speaker, text] = speakerOnly;
+      const startOffset = idx * 15;
+      chunks.push({
+        meetingId,
+        speakerName: speaker.trim(),
+        timestamp: formatSecondsLabel(startOffset),
         startOffset,
         chunkText: text.trim(),
         similarity: 1.0,
       });
+    } else {
+      const startOffset = idx * 15;
+      chunks.push({
+        meetingId,
+        speakerName: 'Transcript',
+        timestamp: formatSecondsLabel(startOffset),
+        startOffset,
+        chunkText: line,
+        similarity: 1.0,
+      });
     }
-  }
+  });
 
   inMemoryChunks.set(meetingId, chunks);
   return chunks;
@@ -123,7 +169,7 @@ export async function answerQuestionOverTranscript(
   chunkTranscript(meetingId, rawTranscript);
 
   // Retrieve relevant dialogue turns
-  const topChunks = await searchTranscriptChunks(meetingId, query, 3);
+  const topChunks = await searchTranscriptChunks(meetingId, query, 5);
 
   const citations = topChunks.map((c) => ({
     speaker: c.speakerName,

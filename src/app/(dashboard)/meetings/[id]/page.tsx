@@ -59,6 +59,8 @@ export default function MeetingDetailPage() {
   const [userQuery, setUserQuery] = useState('');
   const [aiAnswers, setAiAnswers] = useState<Array<{ q: string; a: string }>>([]);
   const [askingAi, setAskingAi] = useState(false);
+  const [suggestedQuestions, setSuggestedQuestions] = useState<string[]>([]);
+  const [suggestionsLoaded, setSuggestionsLoaded] = useState(false);
 
   // Load meeting data
   const loadMeetingData = async () => {
@@ -332,35 +334,61 @@ export default function MeetingDetailPage() {
     }
   };
 
-  const handleAskAi = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!userQuery.trim()) return;
+  useEffect(() => {
+    if (activeTab !== 'ask' || suggestionsLoaded || !transcript?.raw_text || !meetingId) return;
+    let active = true;
+    setSuggestionsLoaded(true);
+    fetch(`/api/qa/suggestions?meeting_id=${encodeURIComponent(meetingId)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (active && json?.success && Array.isArray(json.data)) {
+          setSuggestedQuestions(json.data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeTab, suggestionsLoaded, transcript?.raw_text, meetingId]);
+
+  const submitAskAiQuestion = async (rawQuestion: string) => {
+    const question = rawQuestion.trim();
+    if (question.length < 2 || askingAi) return;
 
     try {
       setAskingAi(true);
-      const question = userQuery;
       setUserQuery('');
 
       const res = await fetch('/api/qa', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ meeting_id: meetingId, question }),
+        body: JSON.stringify({ meeting_id: meetingId, query: question }),
       });
       const json = await res.json();
-      const answer = json.data?.answer || 'No relevant information found in the transcript.';
+      if (!res.ok || !json.success) {
+        const errMsg = json.error?.message || `Request failed (HTTP ${res.status})`;
+        setAiAnswers((prev) => [...prev, { q: question, a: errMsg }]);
+        return;
+      }
 
+      const answer = json.data?.answer || 'No relevant information found in the transcript.';
       setAiAnswers((prev) => [...prev, { q: question, a: answer }]);
     } catch (err: any) {
       setAiAnswers((prev) => [
         ...prev,
         {
-          q: userQuery,
-          a: `Error generating answer: ${err.message}`,
+          q: question,
+          a: `Error generating answer: ${err?.message || 'Network error'}`,
         },
       ]);
     } finally {
       setAskingAi(false);
     }
+  };
+
+  const handleAskAi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitAskAiQuestion(userQuery);
   };
 
   // Filter dialogue by search query
@@ -820,6 +848,31 @@ export default function MeetingDetailPage() {
               <p style={{ fontSize: '0.8rem', color: '#94A3B8', margin: 0, lineHeight: 1.5 }}>
                 Query the verbatim audio transcript. Gemini analyzes dialogue context with citations.
               </p>
+
+              {suggestedQuestions.length > 0 && aiAnswers.length === 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                  {suggestedQuestions.map((sq, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={askingAi}
+                      onClick={() => submitAskAiQuestion(sq)}
+                      style={{
+                        fontSize: '0.75rem',
+                        color: '#93C5FD',
+                        background: 'rgba(59, 130, 246, 0.12)',
+                        border: '1px solid rgba(59, 130, 246, 0.3)',
+                        borderRadius: '999px',
+                        padding: '5px 12px',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      {sq}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {aiAnswers.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '280px', overflowY: 'auto' }}>
